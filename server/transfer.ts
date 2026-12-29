@@ -44,11 +44,43 @@ function actorPending(actor: string) {
   for (const v of pending.values()) if (v.actor === actor) n++;
   return n;
 }
-// 新上传所在目录的过期孤儿临时文件回收：仅删「 basename 以 .momo-<64 hex> 结尾、
-// 不在 pending/completed 中、mtime 早于 TTL」的文件，重启遗留的同目录文件由此覆盖。
-async function sweepOrphanDir(f: SFTPWrapper, path: string, now: number) {
+// 分块上传的临时文件统一存放在目标同目录下的专用目录 .momo-tmp/ 内（同文件系统，
+// 发布时 rename/hardlink 到同目录目标、跨目录 publish 语义不变）。孤儿回收只允许
+// 删除该专用目录内的过期文件，绝不按文件名后缀删除目标目录中的用户文件：
+// 用户可能恰好创建了以 .momo-<64 hex> 结尾的普通文件，曾在真实 VPS 上复现误删。
+const UPLOAD_TMP_DIR = ".momo-tmp";
+function tmpDirOf(path: string) {
   const slash = path.lastIndexOf("/");
-  const dir = slash > 0 ? path.slice(0, slash) : slash === 0 ? "/" : ".";
+  return slash > 0
+    ? path.slice(0, slash) + "/" + UPLOAD_TMP_DIR
+    : slash === 0
+      ? "/" + UPLOAD_TMP_DIR
+      : UPLOAD_TMP_DIR;
+}
+function tmpPathOf(path: string, id: string) {
+  return tmpDirOf(path) + "/" + id;
+}
+async function ensureTmpDir(f: SFTPWrapper, path: string) {
+  const dir = tmpDirOf(path);
+  try {
+    await cb<void>((done) => f.mkdir(dir, { mode: 0o700 }, done));
+  } catch (e) {
+    if ((e as { code?: number }).code !== 2) {
+      // 已存在（code 2 或服务端 errno 形式）由 lstat 复核，非目录则报错
+      const st = await cb<Stats>((done) => f.lstat(dir, done)).catch(
+        () => null,
+      );
+      if (!st?.isDirectory()) throw e;
+    }
+  }
+  // 预置的符号链接不能把清理带出专用目录：是链接即拒绝本轮上传
+  const st = await cb<Stats>((done) => f.lstat(dir, done));
+  if (st.isSymbolicLink() || !st.isDirectory())
+    throw Error("临时目录不可用，请先清理目标目录下的 .momo-tmp");
+  return dir;
+}
+async function sweepOrphanDir(f: SFTPWrapper, path: string, now: number) {
+  const dir = tmpDirOf(path);
   let names: string[];
   try {
     names = (
@@ -58,10 +90,9 @@ async function sweepOrphanDir(f: SFTPWrapper, path: string, now: number) {
     return;
   }
   for (const name of names) {
-    const m = /\.momo-([a-f0-9]{64})$/.exec(name);
-    if (!m || pending.has(m[1]!) || completed.has(m[1]!)) continue;
-    const full =
-      dir === "." ? name : dir === "/" ? "/" + name : dir + "/" + name;
+    if (!/^[a-f0-9]{64}$/.test(name)) continue;
+    if (pending.has(name) || completed.has(name)) continue;
+    const full = dir + "/" + name;
     try {
       const st = await cb<Stats>((done) => f.stat(full, done));
       if (st.isFile() && now - st.mtime * 1000 >= UPLOAD_TTL_MS)
@@ -83,7 +114,7 @@ export async function reapUploads(now = Date.now()) {
     if (v.busy || now - v.last < 900000) continue;
     pending.delete(id);
     try {
-      await cb<void>((done) => v.wrapper.unlink(v.path + ".momo-" + id, done));
+      await cb<void>((done) => v.wrapper.unlink(tmpPathOf(v.path, id), done));
     } catch {
       console.warn("上传临时文件清理失败", v.host);
     }
@@ -149,10 +180,11 @@ export async function chunk(
     (!p.cancel && p.offset !== v.offset)
   )
     throw Error("上传 ID 或偏移量无效");
-  const tmp = p.path + ".momo-" + id;
+  const tmp = tmpPathOf(p.path, id);
   v.busy = true;
   let created = false;
   try {
+    await ensureTmpDir(f, p.path);
     if (p.cancel) {
       if (p.id) await cb<void>((done) => f.unlink(tmp, done));
       pending.delete(id);

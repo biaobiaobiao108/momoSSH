@@ -3,6 +3,7 @@ import { test, expect, afterAll } from "bun:test";
 import { Server, utils } from "ssh2";
 import {
   mkdirSync,
+  readFileSync,
   readdirSync,
   mkdtempSync,
   writeFileSync,
@@ -782,19 +783,26 @@ test("pinned SSH exec and terminal", async () => {
       });
       await reapUploads(Infinity);
       expect(readdirSync(dir).some((n) => n.startsWith("stale"))).toBe(false);
-      // 重启遗留孤儿：同目录 .momo-<id> 且 mtime 过期者，在新上传首块时回收
-      const orphan = "orphan.momo-" + "e".repeat(64);
-      writeFileSync(dir + "/" + orphan, "junk");
+      // 普通用户文件恰好符合旧命名（.momo-<64hex> 结尾）且过期：绝不能被清理
       const { utimesSync } = await import("node:fs");
       const past = new Date(Date.now() - 20 * 60000);
-      utimesSync(dir + "/" + orphan, past, past);
+      const userFile = "keep.momo-" + "e".repeat(64);
+      writeFileSync(dir + "/" + userFile, "user-data");
+      utimesSync(dir + "/" + userFile, past, past);
+      // 专用目录内的过期孤儿才在新上传首块时回收
+      mkdirSync(dir + "/.momo-tmp", { recursive: true });
+      const orphan = "f".repeat(64);
+      writeFileSync(dir + "/.momo-tmp/" + orphan, "junk");
+      utimesSync(dir + "/.momo-tmp/" + orphan, past, past);
       await invoke("upload_chunk", {
         host,
         path: "after-orphan",
         offset: 0,
         data: "YQ==",
       });
-      expect(readdirSync(dir)).not.toContain(orphan);
+      expect(readdirSync(dir)).toContain(userFile);
+      expect(readFileSync(dir + "/" + userFile, "utf8")).toBe("user-data");
+      expect(readdirSync(dir + "/.momo-tmp")).not.toContain(orphan);
       await expect(
         invoke("edit_file", {
           host,
