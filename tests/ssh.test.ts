@@ -403,31 +403,38 @@ test("pinned SSH exec and terminal", async () => {
       ).toMatchObject(
         paths.map((path) => ({
           path,
+          applied: false,
           diff: { before: "1\ntwo=2", after: "3\ntwo=4" },
         })),
       );
-      // 默认预览不带正文；fullPreview=true 才带，且为有界预览
-      const noPreview = (
-        await call("edit_file", {
-          host,
-          path: paths[0]!,
-          version: store.hash(original),
-          edits,
-        })
-      ).structuredContent;
+      // 默认预览不带正文且 applied=false，摘要文案不得误报已保存
+      const noPreviewResult = await call("edit_file", {
+        host,
+        path: paths[0]!,
+        version: store.hash(original),
+        edits,
+      });
+      const noPreview = noPreviewResult.structuredContent;
       expect(noPreview).not.toHaveProperty("preview");
+      expect(noPreview.applied).toBe(false);
+      expect(noPreviewResult.content[0]!.text).toBe(
+        "已生成编辑预览，文件未修改。",
+      );
       const noDiff = noPreview.diff as { after: string };
       expect(noDiff.after).toBe("3\ntwo=4");
-      const withPreview = (
-        await call("edit_file", {
-          host,
-          path: paths[0]!,
-          version: store.hash(original),
-          edits,
-          fullPreview: true,
-        })
-      ).structuredContent;
+      const withPreviewResult = await call("edit_file", {
+        host,
+        path: paths[0]!,
+        version: store.hash(original),
+        edits,
+        fullPreview: true,
+      });
+      const withPreview = withPreviewResult.structuredContent;
       expect(withPreview.preview).toBe("one=3\ntwo=4\n");
+      expect(withPreview.applied).toBe(false);
+      expect(withPreviewResult.content[0]!.text).toBe(
+        "已生成编辑预览，文件未修改。",
+      );
       // SFTP 状态码分类：不存在文件归 NOT_FOUND，权限错误归 PERMISSION_DENIED
       const { sftpErrorCode } = await import("../server/tools");
       expect(
@@ -438,6 +445,18 @@ test("pinned SSH exec and terminal", async () => {
           Object.assign(new Error("Permission denied"), { code: 3 }),
         ),
       ).toBe("PERMISSION_DENIED");
+      expect(
+        sftpErrorCode(Object.assign(new Error("Connection lost"), { code: 7 })),
+      ).toBe("CONNECTION_LOST");
+      expect(
+        sftpErrorCode(Object.assign(new Error("No connection"), { code: 6 })),
+      ).toBe("CONNECTION_LOST");
+      expect(sftpErrorCode(new Error("Connection lost"))).toBe(
+        "CONNECTION_LOST",
+      );
+      expect(
+        sftpErrorCode(Object.assign(new Error("Bad message"), { code: 5 })),
+      ).toBe("INVALID_ARGUMENT");
       expect(sftpErrorCode(new Error("No such file or directory"))).toBe(
         "NOT_FOUND",
       );
@@ -493,6 +512,7 @@ test("pinned SSH exec and terminal", async () => {
         ...paths.map((path) => ({
           path,
           ok: true,
+          applied: true,
           version: store.hash("one=3\ntwo=4\n"),
         })),
         { ok: false, code: "VERSION_CONFLICT" },

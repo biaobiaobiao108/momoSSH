@@ -70,7 +70,7 @@ function summary(key: string, r: Record<string, unknown>) {
       return `已读至字节偏移 ${String(r.offset)}，文件共 ${String(r.size)} 字节。`;
     case "edit_file":
       if (r.unchanged) return "内容未变化，未写入文件。";
-      if ("preview" in r) return "已生成编辑预览，文件未修改。";
+      if (r.applied === false) return "已生成编辑预览，文件未修改。";
       return "已保存并校验文件。";
     case "write_file":
       return "已保存并校验文件。";
