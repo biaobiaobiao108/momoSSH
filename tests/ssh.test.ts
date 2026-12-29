@@ -227,12 +227,12 @@ test("pinned SSH exec and terminal", async () => {
     ),
   ).rejects.toThrow("跳板不可用");
   const client = await connect("", h);
-  reapIdle(Date.now() + 400000);
+  reapIdle(Date.now() + 2000000);
   expect(await connect("", h)).toBe(client);
   const closing = new Promise((r) => s.ch.once("close", r));
   s.ch.close();
   await closing;
-  reapIdle(Date.now() + 400000);
+  reapIdle(Date.now() + 2000000);
   expect(await connect("", h)).not.toBe(client);
   if (process.env.SFTP_SERVER) {
     const { files, get, write } = await import("../server/ssh");

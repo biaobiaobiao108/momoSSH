@@ -115,8 +115,9 @@ const str = z.string(),
     limit,
   };
 export const MCP_INSTRUCTIONS = [
-  "MoMo SSH 管理授权设备上的 Shell 命令、交互终端、后台任务和文件。先用 list_hosts 确认设备别名，其余工具的 host 参数都传该别名。",
-  "命令。exec_command 同步执行并返回 stdout、stderr、exitCode；hasMore=true 时用 read_output 带 id、cursor、stderrCursor 续读。可能超过反代读超时（默认 nginx 示例 3600 秒）时改用 start_job，再用 get_job 与 read_job_log 查状态和日志。exec_batch 对多台设备独立执行，任一设备未授权时整批拒绝。",
+  "MoMo SSH 管理授权设备上的 Shell 命令、交互终端、后台任务和文件。host 参数传 list_hosts 返回的 id；不确定别名时先调 list_hosts（一次），同一会话内不要反复确认。",
+  "命令。exec_command 同步返回 stdout、stderr、exitCode，默认每流 16384 字符，hasMore=true 时用 read_output 带 id、cursor、stderrCursor 续读。可能超过反代读超时（默认 nginx 示例 3600 秒）时改用 start_job，再用 get_job 与 read_job_log 查状态和日志。exec_batch 对多台设备独立执行，任一设备未授权时整批拒绝。test_connection 在连接已建立时只返回 0 毫秒量级假耗时，不要用它判断连通性，要验证就直接执行一条真实命令。",
+  "文件读取省回合：read_file 已返回 size、mtime、完整读取时的 version，不要为读小文件先调 stat_file 或 list_directory；路径不确定时才用 list_directory，属性问题才用 stat_file。",
   "终端。open_session 新建 PTY，write_session 输入并可等待 match，read_session 读输出，screen_session 看屏幕；Web 端正在操作同一会话时拒绝写入。已结束或服务重启后落盘的后台任务只能查状态与日志，不能再停止，远端脱离会话的进程可能继续运行。",
   "文件。read_file 按字节分页，完整读取才返回 version，后续 write_file、edit_file、restore_file 必须带该 version 校验，冲突时先重读再决定是否重试。无 version 的 write_file 只新建，大文件用 read_chunk 与 upload_chunk 分块（base64）。",
   "从 structuredContent 读取结果：成功看 stdout、stderr、exitCode、state 或各列表字段（hosts、sessions、jobs、entries、results），失败看 isError 与 error.code。错误码：INVALID_ARGUMENT 参数错误，HOST_NOT_AUTHORIZED 设备未授权或已停用，NOT_FOUND 对象不存在，VERSION_CONFLICT 文件版本或匹配冲突，FILE_EXISTS 目标已存在。",

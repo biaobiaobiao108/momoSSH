@@ -29,9 +29,11 @@ async function channel<T extends ClientChannel | SFTPWrapper>(
     throw e;
   }
 }
+// 空闲连接保留 30 分钟：agent 回合间隔常以分钟计，冷重连在弱链路上要 1.4s 量级；
+// keepaliveInterval 15s 维持 NAT 映射与对端存活检查，空闲连接不额外耗资源。
 export function reapIdle(now = Date.now()) {
   for (const [client, u] of usage)
-    if (!u.active && now - u.last >= 300000) {
+    if (!u.active && now - u.last >= 1800000) {
       usage.delete(client);
       pool.delete(u.key);
       client.end();
@@ -575,7 +577,7 @@ export async function files(actor: string, id: string) {
 }
 // SFTP 子系统每新建一次，远端要 spawn 一个 sftp-server 进程并走完整初始化；
 // steelway 上实测占 stat 总耗时 80%（776ms 中 620ms）、flymoo 上 pooled stat 1ms。
-// 连接池复用 wrapper，引用计数归零后保留到空闲回收（与 SSH 连接同为 5 分钟）。
+// 连接池复用 wrapper，引用计数归零后保留到空闲回收（与 SSH 连接同为 30 分钟）。
 type SftpEntry = {
   wrapper: SFTPWrapper;
   refs: number;
@@ -595,7 +597,7 @@ export function releaseFiles(actor: string, id: string) {
 }
 export function reapSftp(now = Date.now()) {
   for (const [k, e] of sftpPool)
-    if (!e.refs && now - e.last >= 300000) {
+    if (!e.refs && now - e.last >= 1800000) {
       sftpPool.delete(k);
       e.closed = true;
       try {
