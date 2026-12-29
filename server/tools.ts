@@ -398,7 +398,20 @@ function register(server?: McpServer, actor = "") {
     use(a, p.host, (f) => cb((done) => f.readdir(p.path, done))),
   );
   tool("stat_file", "文件属性", file, true, (a, p) =>
-    use(a, p.host, (f) => cb((done) => f.lstat(p.path, done))),
+    use(a, p.host, async (f) => {
+      const s = await cb<import("ssh2").Stats>((done) => f.lstat(p.path, done));
+      return {
+        mode: s.mode,
+        uid: s.uid,
+        gid: s.gid,
+        size: s.size,
+        atime: s.atime,
+        mtime: s.mtime,
+        isFile: s.isFile(),
+        isDirectory: s.isDirectory(),
+        isSymlink: s.isSymbolicLink(),
+      };
+    }),
   );
   tool(
     "read_file",

@@ -254,6 +254,13 @@ test("pinned SSH exec and terminal", async () => {
       expect(
         await invoke("read_file", { host: "local", path: "text" }),
       ).toMatchObject({ version: store.hash("ab中🌍") });
+      // stat_file 经 MCP 返回普通对象而非 ssh2 Stats 实例
+      const stat = await call("stat_file", { host: "local", path: "text" });
+      expect(stat.isError).toBeUndefined();
+      expect(stat.structuredContent).toMatchObject({
+        isFile: true,
+        size: 9,
+      });
       const v = await write(f, "test", Buffer.from("original"));
       expect((await get(f, "test")).toString()).toBe("original");
       const w = await write(f, "test", Buffer.from("updated"), v.version);
