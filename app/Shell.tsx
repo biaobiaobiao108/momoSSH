@@ -1,0 +1,121 @@
+import { useState, useEffect, useRef } from "react";
+import type { Tab, Prefs } from "./api";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import "@xterm/xterm/css/xterm.css";
+export function Shell({
+  tab,
+  prefs,
+  lost,
+  previews,
+  account,
+}: {
+  tab: Tab;
+  prefs: Prefs;
+  lost: () => void;
+  previews: Map<string, string>;
+  account?: string;
+}) {
+  const term = useRef<Terminal | null>(null);
+  const [status, set] = useState("连接中");
+  const closed = useRef(lost);
+  closed.current = lost;
+  const send = useRef<(s: string) => void>(() => {});
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const t = new Terminal({
+      cursorBlink: true,
+      fontSize: 14,
+      fontFamily: "ui-monospace,monospace",
+      theme: {
+        background: "#11161d",
+        foreground: "#dae4eb",
+        cursor: "#5ee2c1",
+      },
+    });
+    const fit = new FitAddon();
+    term.current = t;
+    t.loadAddon(fit);
+    t.open(ref.current!);
+    const ws = new WebSocket("/socket?id=" + tab.id);
+    function resize() {
+      if (ref.current?.clientWidth && ws.readyState === 1) {
+        fit.fit();
+        set(t.cols + " × " + t.rows);
+        ws.send(t.cols + "," + t.rows);
+      }
+    }
+    ws.onopen = () => {
+      resize();
+      t.focus();
+    };
+    ws.onmessage = (e) => t.write(e.data);
+    const capture = () => {
+      if (document.hidden || !ref.current?.offsetWidth) return;
+      const b = t.buffer.active;
+      const row = b.getLine(b.baseY + b.cursorY)?.translateToString(true);
+      if (row) previews.set(tab.id, row.slice(0, 72));
+    };
+    const observer = new ResizeObserver(capture);
+    observer.observe(ref.current!);
+    const parsed = t.onWriteParsed(capture);
+    ws.onclose = () => {
+      set("连接已关闭");
+      closed.current();
+    };
+    send.current = (d) => {
+      if (ws.readyState === 1) ws.send(new TextEncoder().encode(d));
+      t.focus();
+    };
+    t.onData((d) => {
+      if (ws.readyState === 1) ws.send(new TextEncoder().encode(d));
+    });
+    const ob = new ResizeObserver(resize);
+    window.addEventListener("resize", resize);
+    ob.observe(ref.current!);
+    return () => {
+      window.removeEventListener("resize", resize);
+      ob.disconnect();
+      observer.disconnect();
+      parsed.dispose();
+      ws.onclose = null;
+      ws.close();
+      t.dispose();
+    };
+  }, [tab.id, previews]);
+  useEffect(() => {
+    if (term.current) {
+      term.current.options = {
+        fontSize: prefs.size,
+        lineHeight: prefs.line,
+        cursorStyle: prefs.cursor,
+      };
+      window.dispatchEvent(new Event("resize"));
+    }
+  }, [prefs]);
+  return (
+    <>
+      <div className="status">
+        {account && account + "@"}
+        {tab.host} · {status}
+      </div>
+      <div className="shell" ref={ref} />
+      <div className="keys">
+        {Object.entries({
+          Esc: "\x1b",
+          Tab: "\t",
+          "Ctrl C": "\x03",
+          "Ctrl D": "\x04",
+          "←": "\x1b[D",
+          "↑": "\x1b[A",
+          "↓": "\x1b[B",
+          "→": "\x1b[C",
+        }).map(([label, key]) => (
+          <button key={label} onClick={() => send.current(key)}>
+            {label}
+          </button>
+        ))}
+      </div>
+    </>
+  );
+}

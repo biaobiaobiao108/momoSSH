@@ -1,0 +1,491 @@
+import React, { useRef, useEffect, useState } from "react";
+import { MergeView } from "@codemirror/merge";
+import { Folder, File } from "lucide-react";
+import { ask, toast, leave, dirty } from "./ui";
+import { api } from "./api";
+function Diff({ before, after }: { before: string; after: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const d = new MergeView({
+      parent: ref.current!,
+      a: { doc: before, extensions: [EditorView.editable.of(false)] },
+      b: { doc: after, extensions: [EditorView.editable.of(false)] },
+    });
+    return () => d.destroy();
+  }, [before, after]);
+  return <div className="editor" ref={ref} />;
+}
+import { EditorView, basicSetup } from "codemirror";
+import { json } from "@codemirror/lang-json";
+export function Files({ host }: { host: string }) {
+  const [query, setQuery] = useState(""),
+    [sort, Sort] = useState("名称"),
+    [modified, setModified] = useState(false);
+  const save = useRef<HTMLButtonElement>(null),
+    upload = useRef<HTMLInputElement>(null);
+  const key = useRef(Symbol());
+  useEffect(() => {
+    const mark = key.current;
+    function shortcut(e: KeyboardEvent) {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.key === "s" &&
+        !document.querySelector("dialog[open]") &&
+        !(e.target as Element).closest(".shell") &&
+        ed.current?.offsetWidth
+      ) {
+        e.preventDefault();
+        save.current?.click();
+      }
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => {
+      dirty.delete(mark);
+      window.removeEventListener("keydown", shortcut);
+    };
+  }, []);
+  const [backup, setBackup] = useState(""),
+    [path, setPath] = useState("."),
+    [rows, setRows] = useState<
+      {
+        filename: string;
+        attrs: { mode: number; size: number; mtime: number };
+      }[]
+    >([]),
+    [file, setFile] = useState<{ path: string; version: string; data: string }>();
+  const [progress, report] = useState<string>();
+  const current = useRef<AbortController | null>(null);
+  useEffect(() => () => current.current?.abort(), []);
+  async function transfer(
+    name: string,
+    run: (
+      signal: AbortSignal,
+      advance: (n: number, size: number) => void,
+    ) => Promise<void>,
+  ) {
+    if (current.current) throw Error("已有传输在进行");
+    const controller = new AbortController();
+    current.current = controller;
+    report(name);
+    try {
+      await run(controller.signal, (n, size) =>
+        report(name + " · " + Math.round((n * 100) / Math.max(1, size)) + "%"),
+      );
+    } finally {
+      current.current = null;
+      report(undefined);
+    }
+  }
+  const ed = useRef<HTMLDivElement>(null),
+    view = useRef<EditorView | null>(null);
+  const sequence = useRef(0);
+  const [listing, setListing] = useState(false);
+  const ls = React.useCallback(
+    async (p: string) => {
+      const n = ++sequence.current;
+      setListing(true);
+      try {
+        setBackup("");
+        const r = await api<typeof rows>("list_directory", { host, path: p });
+        if (sequence.current !== n) return;
+        setRows(r);
+        setPath(p);
+        setQuery("");
+        setFile(undefined);
+      } finally {
+        if (sequence.current === n) setListing(false);
+      }
+    },
+    [host],
+  );
+  useEffect(() => {
+    void ls(".");
+  }, [ls]);
+  useEffect(() => {
+    setModified(false);
+    dirty.delete(key.current);
+    if (file) {
+      view.current = new EditorView({
+        parent: ed.current!,
+        doc: file.data,
+        extensions: [
+          basicSetup,
+          EditorView.updateListener.of((u) => {
+            if (u.docChanged) {
+              const changed = u.state.doc.toString() !== file.data;
+              setModified(changed);
+              if (changed) dirty.add(key.current);
+              else dirty.delete(key.current);
+            }
+          }),
+          ...(file.path.endsWith(".json") ? [json()] : []),
+        ],
+      });
+      return () => view.current?.destroy();
+    }
+  }, [file]);
+  async function open(p: string) {
+    const r = await api<{ version: string; data: string }>("read_file", {
+      host,
+      path: p,
+      limit: 8388608,
+      base64: true,
+    });
+    if (!r.version) throw Error("文件超过编辑上限，请下载");
+    const bytes = Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0));
+    setFile({
+      ...r,
+      path: p,
+      data: new TextDecoder("utf8", { fatal: true }).decode(bytes),
+    });
+  }
+  return (
+    <section
+      className="files"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault();
+        if (upload.current) {
+          upload.current.files = e.dataTransfer.files;
+          upload.current.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }}
+    >
+      {listing && <div className="skeleton" />}
+      {progress && (
+        <article>
+          {progress}
+          <progress
+            max={100}
+            value={Number(progress.match(/(\d+)%$/)?.[1] || 0)}
+          />
+          <button onClick={() => current.current?.abort()}>取消传输</button>
+        </article>
+      )}
+      {!file && (
+        <>
+          <div className="crumb">
+            {path.split("/").map((v, i, a) => (
+              <button
+                key={i}
+                onClick={() => ls(a.slice(0, i + 1).join("/") || "/")}
+              >
+                {v === "." ? "主目录" : v || "/"} ›
+              </button>
+            ))}
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void ls(path);
+            }}
+          >
+            <input value={path} onChange={(e) => setPath(e.target.value)} />
+            <button>打开目录</button>
+          </form>
+        </>
+      )}
+      {file ? (
+        <>
+          <header>
+            {file.path}
+            {modified ? " •" : ""}
+            <button
+              ref={save}
+              className="primary"
+              disabled={!modified}
+              onClick={async () => {
+                const data = view.current!.state.doc.toString();
+                if (
+                  !(await ask(
+                    "确认保存修改？",
+                    undefined,
+                    ["保存"],
+                    <Diff before={file.data} after={data} />,
+                  ))
+                )
+                  return;
+                const r = await api<{ backup: string }>("write_file", {
+                  host,
+                  path: file.path,
+                  version: file.version,
+                  data,
+                });
+                setBackup(r.backup);
+                toast("已保存，备份 " + r.backup);
+                await open(file.path);
+              }}
+            >
+              保存
+            </button>
+            {backup && (
+              <button
+                onClick={async () => {
+                  if (!(await ask("用备份替换当前文件？"))) return;
+                  await api("restore_file", {
+                    host,
+                    path: file.path,
+                    version: file.version,
+                    backup,
+                  });
+                  setBackup("");
+                  await open(file.path);
+                }}
+              >
+                恢复备份
+              </button>
+            )}
+            <button
+              onClick={async () => {
+                if (modified && !(await leave())) return;
+                setFile(undefined);
+                setBackup("");
+              }}
+            >
+              返回
+            </button>
+          </header>
+          <div className="editor" ref={ed} />
+        </>
+      ) : (
+        <>
+          <button onClick={() => ls(path + "/..")}>↑ 上一级</button>
+          <button
+            onClick={async () => {
+              const n = await ask("新目录名", "");
+              if (n) {
+                await api("manage_file", {
+                  host,
+                  path: path + "/" + n,
+                  op: "mkdir",
+                });
+                await ls(path);
+              }
+            }}
+          >
+            新建目录
+          </button>
+          <button
+            onClick={async () => {
+              const n = await ask("新文件名", "");
+              if (n) {
+                await api<{ backup: string }>("write_file", {
+                  host,
+                  path: path + "/" + n,
+                  data: "",
+                });
+                await ls(path);
+                await open(path + "/" + n);
+              }
+            }}
+          >
+            新建文件
+          </button>
+          <input
+            type="file"
+            multiple
+            ref={upload}
+            onChange={async (e) => {
+              const queue = Array.from(e.target.files ?? []);
+              for (const [index, f] of queue.entries()) {
+                if (!f) return;
+                e.target.value = "";
+                await transfer(
+                  index + 1 + "/" + queue.length + " " + f.name,
+                  async (signal, advance) => {
+                    const dest = path + "/" + f.name;
+                    let id: string | undefined,
+                      offset = 0;
+                    try {
+                      do {
+                        signal.throwIfAborted();
+                        const data = new Uint8Array(
+                          await f.slice(offset, offset + 1048576).arrayBuffer(),
+                        );
+                        const r = await api<{ id: string; offset: number }>(
+                          "upload_chunk",
+                          {
+                            host,
+                            path: dest,
+                            id,
+                            offset,
+                            data: data.toBase64(),
+                            finish: offset + data.length === f.size,
+                          },
+                        );
+                        id = r.id;
+                        offset = r.offset;
+                        advance(offset, f.size);
+                      } while (offset < f.size);
+                    } catch (e) {
+                      if (id)
+                        await api("upload_chunk", {
+                          host,
+                          path: dest,
+                          id,
+                          offset,
+                          data: "",
+                          cancel: true,
+                        });
+                      throw e;
+                    }
+                  },
+                );
+                await ls(path);
+              }
+            }}
+          />
+          <header>
+            <input
+              placeholder="筛选文件"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            <select value={sort} onChange={(e) => Sort(e.target.value)}>
+              <option>名称</option>
+              <option>大小</option>
+              <option>修改时间</option>
+            </select>
+          </header>
+          {rows
+            .filter((r) => r.filename.includes(query))
+            .sort((a, b) =>
+              sort === "名称"
+                ? a.filename.localeCompare(b.filename)
+                : sort === "大小"
+                  ? b.attrs.size - a.attrs.size
+                  : b.attrs.mtime - a.attrs.mtime,
+            )
+            .map((r) => {
+              const p = path + "/" + r.filename,
+                dir = (r.attrs.mode & 61440) === 16384;
+              return (
+                <article
+                  key={r.filename}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.currentTarget
+                      .querySelector("details")
+                      ?.setAttribute("open", "");
+                  }}
+                >
+                  <button onClick={() => (dir ? ls(p) : open(p))}>
+                    {dir ? <Folder /> : <File />}
+                    {r.filename}
+                  </button>
+                  <small>
+                    {new Date(r.attrs.mtime * 1000).toLocaleDateString()} ·{" "}
+                    {(r.attrs.mode & 511).toString(8)} · {r.attrs.size} B
+                  </small>
+                  <details>
+                    <summary>•••</summary>
+                    <div>
+                      {!dir && (
+                        <button
+                          onClick={async () => {
+                            await transfer(
+                              r.filename,
+                              async (signal, advance) => {
+                                const parts: BlobPart[] = [];
+                                let offset = 0,
+                                  mtime: number | undefined;
+                                do {
+                                  signal.throwIfAborted();
+                                  const b = await api<{
+                                    data: string;
+                                    size: number;
+                                    mtime: number;
+                                    offset: number;
+                                  }>("read_chunk", {
+                                    host,
+                                    path: p,
+                                    offset,
+                                    limit: 1048576,
+                                  });
+                                  if (
+                                    b.size !== r.attrs.size ||
+                                    (mtime !== undefined &&
+                                      mtime !== b.mtime) ||
+                                    (b.offset === offset && b.size > 0)
+                                  )
+                                    throw Error("文件已变化，请刷新目录");
+                                  mtime = b.mtime;
+                                  parts.push(Uint8Array.fromBase64(b.data));
+                                  offset = b.offset;
+                                  advance(offset, b.size);
+                                } while (offset < r.attrs.size);
+                                signal.throwIfAborted();
+                                const a = document.createElement("a");
+                                a.href = URL.createObjectURL(new Blob(parts));
+                                a.download = r.filename;
+                                a.click();
+                                setTimeout(
+                                  () => URL.revokeObjectURL(a.href),
+                                  60000,
+                                );
+                              },
+                            );
+                          }}
+                        >
+                          下载
+                        </button>
+                      )}
+                      <button
+                        onClick={async () => {
+                          const to = await ask("移动到", p);
+                          if (to && to !== p) {
+                            await api("manage_file", {
+                              host,
+                              path: p,
+                              op: "rename",
+                              to,
+                            });
+                            await ls(path);
+                          }
+                        }}
+                      >
+                        移动
+                      </button>
+                      {!dir && (
+                        <button
+                          onClick={async () => {
+                            const toHost = await ask("目标设备", host),
+                              to = toHost && (await ask("目标路径", p));
+                            if (to) {
+                              await api("transfer_file", {
+                                host,
+                                path: p,
+                                toHost,
+                                to,
+                              });
+                              await ls(path);
+                            }
+                          }}
+                        >
+                          复制
+                        </button>
+                      )}
+                      <button
+                        onClick={async () => {
+                          if (await ask("删除 " + p + "？")) {
+                            await api("manage_file", {
+                              host,
+                              path: p,
+                              op: dir ? "rmdir" : "unlink",
+                            });
+                            await ls(path);
+                          }
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </details>
+                </article>
+              );
+            })}
+        </>
+      )}
+    </section>
+  );
+}
