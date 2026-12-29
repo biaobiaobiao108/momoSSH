@@ -129,7 +129,7 @@ test("pinned SSH exec and terminal", async () => {
   );
   const { invoke, mcp } = await import("../server/tools");
   const actor = "mcp";
-  const handler = mcp(actor, "http://localhost");
+  const handler = mcp(actor);
   async function call(name: string, args: unknown) {
     const response = await handler.fetch(
       new Request("http://localhost/mcp/test", {

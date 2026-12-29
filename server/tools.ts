@@ -2,7 +2,7 @@ import { toolResult } from "./response";
 import { copyFile, readRange, range, chunk } from "./transfer";
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { allowed, audit, db, hash, name } from "./store";
+import { allowed, audit, db, hash } from "./store";
 import packageJson from "../package.json";
 const jobHistoryStmt = db.prepare(
   "select json_remove(v,'$.stdout','$.stderr') as v from jobs where actor=?1 or ?1='' order by t desc limit 50",
@@ -36,7 +36,7 @@ import {
 const str = z.string(),
   path = str.min(1),
   host = {
-    host: name.describe("设备别名，先用 list_hosts 查询"),
+    host: z.string().min(1).max(64).describe("设备别名，先用 list_hosts 查询"),
   },
   id = {
     id: z.string().min(1).max(128).describe("会话、任务或命令结果 ID"),
@@ -302,7 +302,7 @@ function register(server?: McpServer, actor = "") {
     "批量执行",
     "多台设备批量执行：command 为每台执行同一命令，commands 为每台按序执行命令数组，各项互不共享 Shell 状态。最多 16 台并发、合计最多 64 次执行；数组模式结果带 index。stopOnError=true 时某台失败后停止该台后续命令。任一设备未授权时整批拒绝。",
     {
-      hosts: z.array(name).min(1).max(32),
+      hosts: z.array(z.string().min(1).max(64)).min(1).max(32),
       command: path.optional(),
       commands: z.array(path).min(1).max(32).optional(),
       stopOnError: z.boolean().optional(),
@@ -739,7 +739,11 @@ function register(server?: McpServer, actor = "") {
     "transfer_file",
     "跨设备复制文件",
     "把源设备文件流式复制到目标设备路径（toHost + to）；目标已存在时拒绝，不覆盖。",
-    { ...file, toHost: name, to: path },
+    {
+      ...file,
+      toHost: z.string().min(1).max(64),
+      to: path,
+    },
     false,
     (a, p, s) =>
       use(a, p.host, (f) =>
@@ -760,20 +764,13 @@ export function invoke(key: string, p: unknown, signal?: AbortSignal) {
   if (!fn) throw Error("未知操作");
   return fn("", p, signal);
 }
-export function mcp(actor: string, origin: string) {
+export function mcp(actor: string) {
   return createMcpHandler(() => {
     const server = new McpServer(
       {
         name: "momo-ssh",
         title: "MoMo SSH",
         version: packageJson.version,
-        icons: [
-          {
-            src: origin + "/icon-256.png",
-            mimeType: "image/png",
-            sizes: ["256x256"],
-          },
-        ],
       },
       { instructions: MCP_INSTRUCTIONS },
     );

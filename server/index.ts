@@ -65,7 +65,7 @@ const cookie = (id: string) => ({
     (origin.startsWith("https:") ? "; Secure" : ""),
 });
 const writers = new Set<string>();
-const handler = mcp("mcp", origin);
+const handler = mcp("mcp");
 // 静态资源预读进内存（含预压缩 .gz），重复请求不走 exists/open；
 // 资源名带 hash 后内容不变，缓存与进程生命周期一致。
 type AssetBytes = Uint8Array<ArrayBuffer>;
