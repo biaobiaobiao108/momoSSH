@@ -401,8 +401,83 @@ test("pinned SSH exec and terminal", async () => {
         (await call("edit_files", { host, files: items })).structuredContent
           .results,
       ).toMatchObject(
-        paths.map((path) => ({ path, preview: "one=3\ntwo=4\n" })),
+        paths.map((path) => ({
+          path,
+          diff: { before: "1\ntwo=2", after: "3\ntwo=4" },
+        })),
       );
+      // 默认预览不带正文；fullPreview=true 才带，且为有界预览
+      const noPreview = (
+        await call("edit_file", {
+          host,
+          path: paths[0]!,
+          version: store.hash(original),
+          edits,
+        })
+      ).structuredContent;
+      expect(noPreview).not.toHaveProperty("preview");
+      const noDiff = noPreview.diff as { after: string };
+      expect(noDiff.after).toBe("3\ntwo=4");
+      const withPreview = (
+        await call("edit_file", {
+          host,
+          path: paths[0]!,
+          version: store.hash(original),
+          edits,
+          fullPreview: true,
+        })
+      ).structuredContent;
+      expect(withPreview.preview).toBe("one=3\ntwo=4\n");
+      // SFTP 状态码分类：不存在文件归 NOT_FOUND，权限错误归 PERMISSION_DENIED
+      const { sftpErrorCode } = await import("../server/tools");
+      expect(
+        sftpErrorCode(Object.assign(new Error("No such file"), { code: 2 })),
+      ).toBe("NOT_FOUND");
+      expect(
+        sftpErrorCode(
+          Object.assign(new Error("Permission denied"), { code: 3 }),
+        ),
+      ).toBe("PERMISSION_DENIED");
+      expect(sftpErrorCode(new Error("No such file or directory"))).toBe(
+        "NOT_FOUND",
+      );
+      expect(
+        sftpErrorCode(Object.assign(new Error("EOF"), { code: 1 })),
+      ).toBeUndefined();
+      const missing = await call("read_files", {
+        host,
+        files: [{ path: "configs/no-such-file" }],
+      });
+      expect(missing.structuredContent.results).toMatchObject([
+        { ok: false, code: "NOT_FOUND" },
+      ]);
+      expect(missing.isError).toBeUndefined();
+      // Web 目录分页对象形态与续页游标
+      const webRaw = await invoke("list_directory", {
+        host,
+        path: "configs",
+        limit: 2,
+      });
+      const webPage = webRaw as {
+        entries: unknown[];
+        total: number;
+        cursor?: number;
+        hasMore: boolean;
+      };
+      expect(webPage.entries).toHaveLength(2);
+      expect(webPage.hasMore).toBe(true);
+      expect(webPage.cursor).toBe(2);
+      const webNextRaw = await invoke("list_directory", {
+        host,
+        path: "configs",
+        limit: 2,
+        cursor: webPage.cursor,
+      });
+      const webNext = webNextRaw as {
+        entries: unknown[];
+        hasMore: boolean;
+      };
+      expect(webNext.entries.length).toBeGreaterThan(0);
       expect((await get(f, paths[0]!)).toString()).toBe(original);
       const applied = (
         await call("edit_files", {

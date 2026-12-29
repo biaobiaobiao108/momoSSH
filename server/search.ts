@@ -74,16 +74,60 @@ const ignored = new Set([
   "vendor",
   "__pycache__",
 ]);
-// Web 文件页单目录列表：不分页，最多返回 2000 项；超出时由目录总上限 20000 报错收敛。
+// 目录短时缓存：实测 3000 项单目录每页重复 readdir 约 6.1s，续页游标从头重扫使整轮线性变慢。
+// 仅续页（cursor>0）读缓存，首屏恒新鲜；缓存 60s、每连接最多 512 个目录，TTL 后自然失效。
+// 失效语义：续页可能漏掉 60s 内新增/删除的条目，目录变化时重新从第一页查。
+const DIR_TTL_MS = 60000,
+  DIR_CACHE_MAX = 512;
+const dirCache = new WeakMap<
+  SFTPWrapper,
+  Map<string, { at: number; rows: FileEntryWithStats[] }>
+>();
+async function directoryCached(
+  f: SFTPWrapper,
+  path: string,
+  signal: AbortSignal,
+  useCache: boolean,
+) {
+  if (useCache) {
+    const hit = dirCache.get(f)?.get(path);
+    if (hit && Date.now() - hit.at < DIR_TTL_MS) return hit.rows;
+  }
+  const rows = await directory(f, path, signal);
+  let cache = dirCache.get(f);
+  if (!cache) {
+    cache = new Map();
+    dirCache.set(f, cache);
+  }
+  cache.delete(path);
+  cache.set(path, { at: Date.now(), rows });
+  while (cache.size > DIR_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  return rows;
+}
+// Web 文件页单目录列表：按 cursor/limit 分页，单目录超 20000 项由 directory() 上限报错。
 export async function listEntries(
   f: SFTPWrapper,
   path: string,
   signal?: AbortSignal,
+  cursor = 0,
+  limit = 2000,
 ) {
   const timeout = AbortSignal.timeout(15000);
   const merged = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const rows = await directory(f, path, merged);
-  return rows.slice(0, 2000);
+  const rows = await directoryCached(f, path, merged, cursor > 0);
+  const entries = rows.slice(cursor, cursor + limit);
+  const next = cursor + entries.length;
+  return {
+    entries,
+    total: rows.length,
+    truncated: rows.length > 2000,
+    cursor: next < rows.length ? next : undefined,
+    hasMore: next < rows.length,
+  };
 }
 async function* walk(
   f: SFTPWrapper,
@@ -96,7 +140,12 @@ async function* walk(
   for (const dir of queue) {
     let entries;
     try {
-      entries = await directory(f, dir.path, signal);
+      entries = await directoryCached(
+        f,
+        dir.path,
+        signal,
+        p.cursor > 0 || (p.lineCursor ?? 0) > 0,
+      );
     } catch (e) {
       signal.throwIfAborted();
       // 根目录不可读时报错；子目录无权访问只跳过该子树，不丢弃整批结果

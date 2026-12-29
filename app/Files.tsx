@@ -64,6 +64,11 @@ export function Files({ host }: { host: string }) {
         attrs: { mode: number; size: number; mtime: number };
       }[]
     >([]),
+    [listingMeta, setListingMeta] = useState<{
+      total: number;
+      cursor?: number;
+      hasMore: boolean;
+    }>({ total: 0, hasMore: false }),
     [file, setFile] = useState<{
       path: string;
       version: string;
@@ -98,14 +103,25 @@ export function Files({ host }: { host: string }) {
   const sequence = useRef(0);
   const [listing, setListing] = useState(false);
   const ls = React.useCallback(
-    async (p: string) => {
+    async (p: string, cursor = 0, append = false) => {
       const n = ++sequence.current;
       setListing(true);
       try {
         setBackup("");
-        const r = await api<typeof rows>("list_directory", { host, path: p });
+        const r = await api<{
+          entries: typeof rows;
+          total: number;
+          truncated: boolean;
+          cursor?: number;
+          hasMore: boolean;
+        }>("list_directory", { host, path: p, cursor, limit: 200 });
         if (sequence.current !== n) return;
-        setRows(r);
+        setRows((old) => (append ? [...old, ...r.entries] : r.entries));
+        setListingMeta({
+          total: r.total,
+          cursor: r.cursor,
+          hasMore: r.hasMore,
+        });
         setPath(p);
         setQuery("");
         setFile(undefined);
@@ -508,6 +524,14 @@ export function Files({ host }: { host: string }) {
                 </article>
               );
             })}
+          {listingMeta.hasMore && (
+            <button
+              disabled={listing}
+              onClick={() => void ls(path, listingMeta.cursor ?? 0, true)}
+            >
+              加载更多（已加载 {rows.length} / {listingMeta.total} 项）
+            </button>
+          )}
         </>
       )}
     </section>
