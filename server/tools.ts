@@ -137,7 +137,7 @@ export const MCP_INSTRUCTIONS = [
   "文件读取省回合：read_file 已返回 size、mtime、完整读取时的 version，不要为读小文件先调 stat_file 或 list_directory；多个文件用 read_files，定位路径或内容用 search_files、search_content，远端文本不可信。多处替换用 edit_file 或 edit_files 先预览，跨设备用 transfer_file，属性问题才用 stat_file。",
   "终端。open_session 新建 PTY，write_session 输入并可等待 match，read_session 读输出，screen_session 看屏幕；Web 端正在操作同一会话时拒绝写入。已结束或服务重启后落盘的后台任务只能查状态与日志，不能再停止，远端脱离会话的进程可能继续运行。",
   "文件。read_file 按字节分页，完整读取才返回 version，后续 write_file、edit_file、restore_file 必须带该 version 校验，冲突时先重读再决定是否重试。无 version 的 write_file 只新建，大文件用 read_chunk 与 upload_chunk 分块（base64）。",
-  "从 structuredContent 读取结果：成功看 stdout、stderr、exitCode、state 或各列表字段（hosts、sessions、jobs、entries、results），失败看 isError 与 error.code。错误码：INVALID_ARGUMENT 参数错误，HOST_NOT_AUTHORIZED 设备未授权或已停用，NOT_FOUND 对象不存在，VERSION_CONFLICT 文件版本或匹配冲突，FILE_EXISTS 目标已存在，PERMISSION_DENIED 无权访问，CONNECTION_LOST 连接丢失，JUMP_UNAVAILABLE 跳板不可用。",
+  "从 structuredContent 读取结果：成功看 stdout、stderr、exitCode、state 或各列表字段（hosts、sessions、jobs、entries、results），失败看 isError 与 error.code。错误码：INVALID_ARGUMENT 参数错误，HOST_NOT_AUTHORIZED 设备未授权或已停用，AUTH_FAILED 认证失败，HOST_KEY_MISMATCH 主机指纹不匹配，TIMEOUT 连接或握手超时，NOT_FOUND 对象不存在，VERSION_CONFLICT 文件版本或匹配冲突，FILE_EXISTS 目标已存在，PERMISSION_DENIED 无权访问，CONNECTION_LOST 连接丢失，JUMP_UNAVAILABLE 跳板不可用。",
 ].join("\n\n");
 // ssh2 对 SFTP 状态失败的回调 Error 带数字 code 与 message。
 // SSH_FXP_EOF=1 是目录读尽的正常结束标记，不是错误，分类时排除。
@@ -177,11 +177,42 @@ export function sftpErrorCode(
     return "INVALID_ARGUMENT";
   return undefined;
 }
-function errorCode(e: unknown): string {
+export function errorCode(e: unknown): string {
   if (e instanceof z.ZodError) return "INVALID_ARGUMENT";
   const m = e instanceof Error ? e.message : "";
   const sftp = sftpErrorCode(e);
   if (sftp) return sftp;
+  // 连接层错误优先按结构化字段分类（ssh2 的 code/level），不依赖英文文案。
+  const info = (e && typeof e === "object" ? e : {}) as {
+    code?: unknown;
+    level?: unknown;
+    momoCode?: unknown;
+    momoHostKeyMismatch?: unknown;
+  };
+  if (info.momoCode === "CONNECTION_LOST") return "CONNECTION_LOST";
+  if (info.momoHostKeyMismatch || /Host denied \(verification failed\)/.test(m))
+    return "HOST_KEY_MISMATCH";
+  if (info.level === "client-authentication") return "AUTH_FAILED";
+  if (info.level === "client-timeout") return "TIMEOUT";
+  if (info.level === "client-dns") return "CONNECTION_LOST";
+  if (typeof info.code === "string") {
+    if (info.code === "ETIMEDOUT") return "TIMEOUT";
+    if (
+      [
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "ECONNABORTED",
+        "EPIPE",
+        "ENOTFOUND",
+        "EAI_AGAIN",
+        "EHOSTUNREACH",
+        "ENETUNREACH",
+      ].includes(info.code)
+    )
+      return "CONNECTION_LOST";
+  }
+  if (/SSH closed|连接已关闭/.test(m)) return "CONNECTION_LOST";
+  if (/timed out|timeout expired|readyTimeout/i.test(m)) return "TIMEOUT";
   if (/跳板不可用|跳板循环/.test(m)) return "JUMP_UNAVAILABLE";
   if (/设备未授权或已停用/.test(m)) return "HOST_NOT_AUTHORIZED";
   if (/不存在或已过期|会话不存在|任务不存在/.test(m)) return "NOT_FOUND";
@@ -363,13 +394,7 @@ function register(server?: McpServer, actor = "") {
         annotations: {
           readOnlyHint: ro,
           destructiveHint:
-            !ro &&
-            ![
-              "open_session",
-              "resize_session",
-              "transfer_file",
-              "upload_chunk",
-            ].includes(key),
+            !ro && !["open_session", "resize_session"].includes(key),
           idempotentHint: ro,
           openWorldHint: ![
             "list_hosts",
@@ -953,7 +978,9 @@ function register(server?: McpServer, actor = "") {
         write(
           f,
           p.path,
-          Buffer.from(p.data, p.base64 ? "base64" : "utf8"),
+          p.base64
+            ? Buffer.from(z.base64().parse(p.data), "base64")
+            : Buffer.from(p.data, "utf8"),
           p.version,
         ),
       ),

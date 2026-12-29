@@ -61,11 +61,12 @@ const reply = (v: unknown, status = 200, headers = {}) =>
       ...headers,
     },
   });
-const cookie = (id: string) => ({
+const cookie = (id: string, maxAge = 43200) => ({
   "Set-Cookie":
     "momo=" +
     id +
-    "; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200" +
+    "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" +
+    maxAge +
     (origin.startsWith("https:") ? "; Secure" : ""),
 });
 const writers = new Set<string>();
@@ -215,7 +216,7 @@ const app = Bun.serve<{ id: string; login: string }>({
       const op = path.slice(1);
       if (op === "logout") {
         logins.delete(login);
-        return reply({}, 200, cookie(""));
+        return reply({}, 200, cookie("", 0));
       }
       if (op === "audit") {
         if (typeof p.requestId === "string" && p.requestId) {

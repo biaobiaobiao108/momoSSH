@@ -576,7 +576,68 @@ test("pinned SSH exec and terminal", async () => {
         "已生成编辑预览，文件未修改。",
       );
       // SFTP 状态码分类：不存在文件归 NOT_FOUND，权限错误归 PERMISSION_DENIED
-      const { sftpErrorCode } = await import("../server/tools");
+      const { sftpErrorCode, errorCode } = await import("../server/tools");
+      // 连接层错误按结构化字段分类：网络码、ssh2 level、指纹标记
+      expect(
+        errorCode(
+          Object.assign(new Error("connect ECONNREFUSED"), {
+            code: "ECONNREFUSED",
+          }),
+        ),
+      ).toBe("CONNECTION_LOST");
+      expect(
+        errorCode(
+          Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT" }),
+        ),
+      ).toBe("TIMEOUT");
+      expect(
+        errorCode(
+          Object.assign(
+            new Error("All configured authentication methods failed"),
+            { level: "client-authentication" },
+          ),
+        ),
+      ).toBe("AUTH_FAILED");
+      expect(
+        errorCode(Object.assign(new Error(""), { level: "client-timeout" })),
+      ).toBe("TIMEOUT");
+      expect(
+        errorCode(
+          Object.assign(new Error("Host denied (verification failed)"), {
+            momoHostKeyMismatch: true,
+          }),
+        ),
+      ).toBe("HOST_KEY_MISMATCH");
+      expect(
+        errorCode(
+          Object.assign(new Error("SSH closed"), {
+            momoCode: "CONNECTION_LOST",
+          }),
+        ),
+      ).toBe("CONNECTION_LOST");
+      // write_file 的 base64 严格校验：非法字符与错误 padding 拒绝、合法解码写入
+      const badB64 = await call("write_file", {
+        host,
+        path: "configs/bad-b64.txt",
+        data: "not*base64!!",
+        base64: true,
+      });
+      expect(badB64.isError).toBe(true);
+      const badPad = await call("write_file", {
+        host,
+        path: "configs/bad-pad.txt",
+        data: "aGVsbG8",
+        base64: true,
+      });
+      expect(badPad.isError).toBe(true);
+      const okB64 = await call("write_file", {
+        host,
+        path: "configs/ok-b64.txt",
+        data: Buffer.from("你好").toString("base64"),
+        base64: true,
+      });
+      expect(okB64.isError).toBeUndefined();
+
       expect(
         sftpErrorCode(Object.assign(new Error("No such file"), { code: 2 })),
       ).toBe("NOT_FOUND");

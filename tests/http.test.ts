@@ -47,6 +47,13 @@ test("admin and MCP lifecycle", async () => {
     const login = await post("login", password);
     cookie = login.headers.get("set-cookie")!.split(";")[0] ?? "";
     expect((await post("state", {})).status).toBe(200);
+    // 登出须立即过期 Cookie，且服务端会话失效后需重新登录
+    const out = await post("logout", {});
+    expect(out.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect((await post("state", {})).status).toBe(401);
+    const relogin = await post("login", password);
+    cookie = relogin.headers.get("set-cookie")!.split(";")[0] ?? "";
+    expect((await post("state", {})).status).toBe(200);
     const secret = randomBytes(16).toString("hex");
     expect((await post("key", { id: "login", password: secret })).status).toBe(
       200,
@@ -103,6 +110,45 @@ test("admin and MCP lifecycle", async () => {
     expect(list).toContain("设备别名，先用 list_hosts 查询");
     expect(list).toContain('"additionalProperties":false');
     expect(list).not.toContain("\\p{");
+    const toolsList = (
+      JSON.parse(
+        list
+          .split("\n")
+          .find((x) => x.startsWith("data:"))!
+          .slice(5),
+      ) as { result?: { tools?: unknown } }
+    ).result?.tools as {
+      name: string;
+      annotations?: {
+        readOnlyHint?: boolean;
+        destructiveHint?: boolean;
+        idempotentHint?: boolean;
+        openWorldHint?: boolean;
+      };
+    }[];
+    const ann = (n: string) => toolsList.find((t) => t.name === n)?.annotations;
+    // 写操作不得标为非破坏；只读须只读且幂等
+    for (const w of [
+      "transfer_file",
+      "upload_chunk",
+      "write_file",
+      "exec_command",
+    ])
+      expect(ann(w)).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: true,
+      });
+    expect(ann("open_session")).toMatchObject({ destructiveHint: false });
+    expect(ann("resize_session")).toMatchObject({ destructiveHint: false });
+    for (const r of ["read_file", "list_hosts", "get_job"])
+      expect(ann(r)).toMatchObject({
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+      });
+    expect(ann("read_file")).toMatchObject({ openWorldHint: true });
+    expect(ann("list_hosts")).toMatchObject({ openWorldHint: false });
+
     expect(
       await (
         await rpc("tools/call", { name: "list_hosts", arguments: {} })
@@ -111,7 +157,7 @@ test("admin and MCP lifecycle", async () => {
     const call = async (name: string, args: unknown) =>
       await (await rpc("tools/call", { name, arguments: args })).text();
     expect(await call("list_hosts", {})).not.toContain("other");
-    cookie = login.headers.get("set-cookie")!.split(";")[0] ?? "";
+    cookie = relogin.headers.get("set-cookie")!.split(";")[0] ?? "";
     expect((await post("host", { ...host, id: "other" })).status).toBe(200);
     cookie = "";
     expect(await call("list_hosts", {})).toContain("other");
@@ -143,7 +189,7 @@ test("admin and MCP lifecycle", async () => {
     });
     expect(errBody).toContain('"code":"HOST_NOT_AUTHORIZED"');
     expect(errBody).toContain('"ok":false');
-    cookie = login.headers.get("set-cookie")!.split(";")[0] ?? "";
+    cookie = relogin.headers.get("set-cookie")!.split(";")[0] ?? "";
     expect(
       (await post("host", { ...host, username: "different" })).status,
     ).toBe(200);

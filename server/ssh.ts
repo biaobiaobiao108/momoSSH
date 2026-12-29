@@ -132,12 +132,25 @@ export async function connect(
     }
     return new Promise<Client>((resolve, reject) => {
       const c = new Client();
+      let hostKeyMismatch = false;
+      const fail = (e: Error) => {
+        if (hostKeyMismatch)
+          (e as Error & { momoHostKeyMismatch?: boolean }).momoHostKeyMismatch =
+            true;
+        reject(e);
+      };
       c.once("ready", () => resolve(c))
-        .on("error", reject)
+        .on("error", fail)
         .once("close", () => {
           usage.delete(c);
           if (pool.get(k) === p) pool.delete(k);
-          reject(Error("SSH closed"));
+          const e = Error("SSH closed") as Error & {
+            momoCode?: string;
+            momoHostKeyMismatch?: boolean;
+          };
+          e.momoCode = "CONNECTION_LOST";
+          if (hostKeyMismatch) e.momoHostKeyMismatch = true;
+          reject(e);
         });
       c.connect({
         ...auth,
@@ -158,6 +171,7 @@ export async function connect(
             probe(fp);
             return false;
           }
+          if (fp !== h.fingerprint) hostKeyMismatch = true;
           return fp === h.fingerprint;
         },
       });
