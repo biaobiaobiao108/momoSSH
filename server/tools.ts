@@ -5,6 +5,16 @@ import { z } from "zod";
 import { pipeline } from "node:stream/promises";
 import { allowed, audit, db, hash, name } from "./store";
 import packageJson from "../package.json";
+const jobHistoryStmt = db.prepare(
+  "select json_remove(v,'$.stdout','$.stderr') as v from jobs where actor=?1 or ?1='' order by t desc limit 50",
+);
+const jobExistsStmt = db.prepare(
+  "select id from jobs where id=?1 and (actor=?2 or ?2='')",
+);
+const jobIndex = db.prepare(
+  "create index if not exists jobs_actor_t on jobs(actor,t desc)",
+);
+jobIndex.run();
 import {
   connect,
   page,
@@ -289,7 +299,7 @@ function register(server?: McpServer, actor = "") {
   tool(
     "exec_batch",
     "批量执行",
-    "多台设备批量执行：command 为每台执行同一命令，commands 为每台按序执行命令数组，各项互不共享 Shell 状态。最多 4 台并发、合计最多 64 次执行；数组模式结果带 index。stopOnError=true 时某台失败后停止该台后续命令。任一设备未授权时整批拒绝。",
+    "多台设备批量执行：command 为每台执行同一命令，commands 为每台按序执行命令数组，各项互不共享 Shell 状态。最多 16 台并发、合计最多 64 次执行；数组模式结果带 index。stopOnError=true 时某台失败后停止该台后续命令。任一设备未授权时整批拒绝。",
     {
       hosts: z.array(name).min(1).max(32),
       command: path.optional(),
@@ -331,7 +341,7 @@ function register(server?: McpServer, actor = "") {
       const results: Awaited<ReturnType<typeof execute>>[] = [];
       const queue = ids.entries();
       await Promise.all(
-        ids.slice(0, 4).map(async () => {
+        ids.slice(0, 16).map(async () => {
           for (const [i, h] of queue) results[i] = await execute(h);
         }),
       );
@@ -366,11 +376,7 @@ function register(server?: McpServer, actor = "") {
     const job = kind === "job";
     function history(a: string) {
       const visible = new Set(allowed().map((h) => h.id));
-      return db
-        .query<{ v: string }, [string]>(
-          "select json_remove(v,'$.stdout','$.stderr') as v from jobs where actor=?1 or ?1='' order by t desc limit 50",
-        )
-        .all(a)
+      return (jobHistoryStmt.all(a) as { v: string }[])
         .map((row) => JSON.parse(row.v) as ReturnType<typeof read>)
         .filter((r) => visible.has(r.host));
     }
@@ -450,11 +456,7 @@ function register(server?: McpServer, actor = "") {
       false,
       (a, p) => {
         if (job && !sessions.has(p.id)) {
-          const row = db
-            .query<{ id: string }, [string, string]>(
-              "select id from jobs where id=?1 and (actor=?2 or ?2='')",
-            )
-            .get(p.id, a);
+          const row = jobExistsStmt.get(p.id, a) as { id: string } | null;
           if (!row) throw Error("任务不存在");
           throw Error("任务已结束或不在本进程，无法停止；远端进程可能继续运行");
         }
@@ -770,9 +772,9 @@ export function mcp(actor: string, origin: string) {
         version: packageJson.version,
         icons: [
           {
-            src: origin + "/icon-192.png",
+            src: origin + "/icon-256.png",
             mimeType: "image/png",
-            sizes: ["192x192"],
+            sizes: ["256x256"],
           },
         ],
       },

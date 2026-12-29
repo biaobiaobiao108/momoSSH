@@ -71,7 +71,7 @@ test("admin and MCP lifecycle", async () => {
         clientInfo: { name: "test", version: "1" },
       })
     ).text();
-    expect(init).toContain(origin + "/icon-192.png");
+    expect(init).toContain(origin + "/icon-256.png");
     expect(init).not.toContain(url);
     expect(init).toContain("MoMo SSH 管理授权设备");
     expect(init).toContain("HOST_NOT_AUTHORIZED");
