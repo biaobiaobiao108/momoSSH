@@ -370,6 +370,7 @@ export async function start(
           s.last,
           JSON.stringify({ ...read(s), tracked }),
         ]);
+      if (kind === "job") sessions.delete(s.id);
       for (const notify of s.changed) notify();
       resolve();
     });

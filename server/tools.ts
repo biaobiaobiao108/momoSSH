@@ -106,7 +106,7 @@ const str = z.string(),
 export const MCP_INSTRUCTIONS = [
   "MoMo SSH 管理授权设备上的 Shell 命令、交互终端、后台任务和文件。先用 list_hosts 确认设备别名，其余工具的 host 参数都传该别名。",
   "命令。exec_command 同步执行并返回 stdout、stderr、exitCode；hasMore=true 时用 read_output 带 id、cursor、stderrCursor 续读。可能超过反代读超时（默认 nginx 示例 3600 秒）时改用 start_job，再用 get_job 与 read_job_log 查状态和日志。exec_batch 对多台设备独立执行，任一设备未授权时整批拒绝。",
-  "终端。open_session 新建 PTY，write_session 输入并可等待 match，read_session 读输出，screen_session 看屏幕；Web 端正在操作同一会话时拒绝写入。服务端重启后落盘的后台任务只能查状态与日志，不能再停止，远端脱离会话的进程可能继续运行。",
+  "终端。open_session 新建 PTY，write_session 输入并可等待 match，read_session 读输出，screen_session 看屏幕；Web 端正在操作同一会话时拒绝写入。已结束或服务重启后落盘的后台任务只能查状态与日志，不能再停止，远端脱离会话的进程可能继续运行。",
   "文件。read_file 按字节分页，完整读取才返回 version，后续 write_file、edit_file、restore_file 必须带该 version 校验，冲突时先重读再决定是否重试。无 version 的 write_file 只新建，大文件用 read_chunk 与 upload_chunk 分块（base64）。",
   "从 structuredContent 读取结果：成功看 stdout、stderr、exitCode、state 或各列表字段（hosts、sessions、jobs、entries、results），失败看 isError 与 error.code。错误码：INVALID_ARGUMENT 参数错误，HOST_NOT_AUTHORIZED 设备未授权或已停用，NOT_FOUND 对象不存在，VERSION_CONFLICT 文件版本或匹配冲突，FILE_EXISTS 目标已存在。",
 ].join("\n\n");
@@ -378,7 +378,7 @@ function register(server?: McpServer, actor = "") {
       "list_" + kind + "s",
       job ? "列出后台任务" : "列出终端会话",
       job
-        ? "列出任务：本进程运行中的任务与落盘历史（每授权最近 50 条），不含日志正文。"
+        ? "列出任务：运行中的任务与已结束的落盘历史（每身份最近 50 条），不含日志正文。"
         : "列出运行中的终端会话（MCP 与 Web 端）。没有活动会话不代表设备离线。",
       {},
       true,
@@ -402,7 +402,7 @@ function register(server?: McpServer, actor = "") {
       job ? "read_job_log" : "read_session",
       job ? "读取任务日志" : "读取终端输出",
       job
-        ? "分页读取任务日志（stdout 与 stderr 双游标），可带 waitMs 等待结束；等待超时不停止任务。服务重启后的落盘任务只能查状态与日志。"
+        ? "分页读取任务日志（stdout 与 stderr 双游标），可带 waitMs 等待结束；等待超时不停止任务。已结束的任务读落盘记录，只能查状态与日志。"
         : "读取终端输出；带 match 时等待新输出出现匹配文本（默认等 15000 毫秒），reason 为 matched、timeout 或 finished。",
       {
         ...id,
@@ -428,7 +428,7 @@ function register(server?: McpServer, actor = "") {
         const reason = ms
           ? await waitFor(session, ms, signal, match, p.cursor)
           : undefined;
-        const r = read(find(a, p.id));
+        const r = read(session);
         return {
           ...(a ||
           p.limit ||
@@ -444,7 +444,7 @@ function register(server?: McpServer, actor = "") {
       job ? "stop_job" : "close_session",
       job ? "停止后台任务" : "关闭终端会话",
       job
-        ? "请求停止后台任务。任务不在当前进程（服务重启后）时拒绝，远端进程可能继续运行。"
+        ? "请求停止仍在运行的后台任务。已结束的任务拒绝；服务重启后脱离本进程的远端进程可能继续运行，无法停止。"
         : "关闭交互终端会话；远端脱离该会话的进程可能继续运行。",
       id,
       false,
@@ -456,7 +456,7 @@ function register(server?: McpServer, actor = "") {
             )
             .get(p.id, a);
           if (!row) throw Error("任务不存在");
-          throw Error("任务不在本进程，无法停止；远端进程可能继续运行");
+          throw Error("任务已结束或不在本进程，无法停止；远端进程可能继续运行");
         }
         return cancel(find(a, p.id));
       },
@@ -475,7 +475,7 @@ function register(server?: McpServer, actor = "") {
           }
           const session = find(a, p.id);
           if (p.waitMs) await waitFor(session, p.waitMs, signal);
-          return view(find(a, p.id));
+          return view(session);
         },
       );
     else {
@@ -509,7 +509,7 @@ function register(server?: McpServer, actor = "") {
               cursor,
             );
             return {
-              ...page(read(find(a, p.id)), {
+              ...page(read(session), {
                 cursor,
                 stderrCursor,
                 limit: p.limit,

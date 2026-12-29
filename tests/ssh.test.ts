@@ -183,12 +183,16 @@ test("pinned SSH exec and terminal", async () => {
   await expect(pending).rejects.toThrow();
   expect(s.changed.size).toBe(0);
   const job = await start("", "local", "job", "demo", 1500);
+  // 已结束的 job 立即离开内存，状态与日志走落盘记录
+  for (let i = 0; i < 40 && sessions.has(job.id); i++) await Bun.sleep(50);
+  expect(sessions.has(job.id)).toBe(false);
   expect(await invoke("get_job", { id: job.id, waitMs: 1000 })).toMatchObject({
     state: "failed",
     exitCode: 3,
   });
-  // 落盘任务不在本进程时 stop_job 明确拒绝，不谎报已停止
-  sessions.delete(job.id);
+  const jobLog = await invoke("read_job_log", { id: job.id });
+  expect(jobLog).toMatchObject({ stdout: "hello", exitCode: 3 });
+  // 已结束的任务 stop_job 明确拒绝，不谎报已停止
   await expect(invoke("stop_job", { id: job.id })).rejects.toThrow("无法停止");
   await expect(invoke("stop_job", { id: "0".repeat(64) })).rejects.toThrow(
     "任务不存在",
