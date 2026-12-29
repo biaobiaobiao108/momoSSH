@@ -403,31 +403,37 @@ test("pinned SSH exec and terminal", async () => {
       ).toMatchObject(
         paths.map((path) => ({
           path,
+          applied: false,
           diff: { before: "1\ntwo=2", after: "3\ntwo=4" },
         })),
       );
       // 默认预览不带正文；fullPreview=true 才带，且为有界预览
-      const noPreview = (
-        await call("edit_file", {
-          host,
-          path: paths[0]!,
-          version: store.hash(original),
-          edits,
-        })
-      ).structuredContent;
+      const noPreviewResponse = await call("edit_file", {
+        host,
+        path: paths[0]!,
+        version: store.hash(original),
+        edits,
+      });
+      const noPreview = noPreviewResponse.structuredContent;
+      expect(noPreview.applied).toBe(false);
+      expect(noPreviewResponse.content[0]?.text).toBe(
+        "已生成编辑预览，文件未修改。",
+      );
       expect(noPreview).not.toHaveProperty("preview");
       const noDiff = noPreview.diff as { after: string };
       expect(noDiff.after).toBe("3\ntwo=4");
-      const withPreview = (
-        await call("edit_file", {
-          host,
-          path: paths[0]!,
-          version: store.hash(original),
-          edits,
-          fullPreview: true,
-        })
-      ).structuredContent;
-      expect(withPreview.preview).toBe("one=3\ntwo=4\n");
+      const withPreview = await call("edit_file", {
+        host,
+        path: paths[0]!,
+        version: store.hash(original),
+        edits,
+        fullPreview: true,
+      });
+      expect(withPreview.structuredContent).toMatchObject({
+        applied: false,
+        preview: "one=3\ntwo=4\n",
+      });
+      expect(withPreview.content[0]?.text).toBe("已生成编辑预览，文件未修改。");
       // SFTP 状态码分类：不存在文件归 NOT_FOUND，权限错误归 PERMISSION_DENIED
       const { sftpErrorCode } = await import("../server/tools");
       expect(
@@ -444,6 +450,19 @@ test("pinned SSH exec and terminal", async () => {
       expect(
         sftpErrorCode(Object.assign(new Error("EOF"), { code: 1 })),
       ).toBeUndefined();
+      for (const [code, expected] of [
+        [5, "SFTP_PROTOCOL_ERROR"],
+        [6, "NO_CONNECTION"],
+        [7, "CONNECTION_LOST"],
+        [8, "OPERATION_UNSUPPORTED"],
+      ] as const) {
+        expect(
+          sftpErrorCode(Object.assign(new Error("remote error"), { code })),
+        ).toBe(expected);
+      }
+      expect(sftpErrorCode(new Error("No response from server"))).toBe(
+        "CONNECTION_LOST",
+      );
       const missing = await call("read_files", {
         host,
         files: [{ path: "configs/no-such-file" }],
@@ -493,6 +512,7 @@ test("pinned SSH exec and terminal", async () => {
         ...paths.map((path) => ({
           path,
           ok: true,
+          applied: true,
           version: store.hash("one=3\ntwo=4\n"),
         })),
         { ok: false, code: "VERSION_CONFLICT" },
@@ -538,6 +558,22 @@ test("pinned SSH exec and terminal", async () => {
         }),
       ]);
       expect(race.filter((r) => r.isError)).toHaveLength(1);
+      const success = race.find((r) => !r.isError);
+      expect(success?.structuredContent.applied).toBe(true);
+      expect(success?.content[0]?.text).toBe("已保存并校验文件。");
+      const unchanged = await call("edit_file", {
+        host,
+        path: paths[0]!,
+        version: store.hash("one=3\ntwo=4\n"),
+        search: "one=3",
+        replacement: "one=3",
+        apply: true,
+      });
+      expect(unchanged.structuredContent).toMatchObject({
+        applied: false,
+        unchanged: true,
+      });
+      expect(unchanged.content[0]?.text).toBe("内容未变化，未写入文件。");
       expect(
         race.find((r) => r.isError)?.structuredContent.error,
       ).toMatchObject({ code: "VERSION_CONFLICT" });
