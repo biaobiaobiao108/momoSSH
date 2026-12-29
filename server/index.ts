@@ -10,10 +10,11 @@ import {
   saveKey,
   token,
   audit,
+  flushAudit,
 } from "./store";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { invoke, mcp, message } from "./tools";
-import { connect, reset, sessions, resize } from "./ssh";
+import { buffered, connect, reset, sessions, resize } from "./ssh";
 import { z } from "zod";
 const origin = new URL(process.env.PUBLIC_URL || "http://localhost:3000")
   .origin;
@@ -24,10 +25,10 @@ if (mcpToken.length < 32) throw Error("MCP_TOKEN 至少 32 位");
 delete process.env.MCP_TOKEN;
 const digest = await Bun.password.hash(password);
 delete process.env.ADMIN_PASSWORD;
+const tokenDigest = createHash("sha256").update(mcpToken).digest();
 function tokenOk(supplied: string) {
   const a = createHash("sha256").update(supplied).digest();
-  const b = createHash("sha256").update(mcpToken).digest();
-  return timingSafeEqual(a, b);
+  return timingSafeEqual(a, tokenDigest);
 }
 const logins = new Map<string, number>();
 const buckets = new Map<string, { count: number; reset: number }>();
@@ -66,6 +67,24 @@ const cookie = (id: string) => ({
 });
 const writers = new Set<string>();
 const handler = mcp("mcp", origin);
+// 静态资源预读进内存（含预压缩 .gz），重复请求不走 exists/open；
+// 资源名带 hash 后内容不变，缓存与进程生命周期一致。
+type AssetBytes = Uint8Array<ArrayBuffer>;
+const assetCache = new Map<string, { gzip?: AssetBytes; raw?: AssetBytes }>();
+async function loadAsset(name: string) {
+  const hit = assetCache.get(name);
+  if (hit) return hit;
+  const entry: { gzip?: AssetBytes; raw?: AssetBytes } = {};
+  const gz = Bun.file("dist/" + name + ".gz");
+  if (await gz.exists()) entry.gzip = new Uint8Array(await gz.arrayBuffer());
+  const raw = Bun.file("dist/" + name);
+  if (await raw.exists()) entry.raw = new Uint8Array(await raw.arrayBuffer());
+  assetCache.set(name, entry);
+  return entry;
+}
+const auditRecent = db.prepare(
+  "select * from audit order by rowid desc limit 200",
+);
 const app = Bun.serve<{ id: string; login: string }>({
   port: Number(process.env.PORT || 3000),
   maxRequestBodySize: 16 * 1024 * 1024,
@@ -86,15 +105,31 @@ const app = Bun.serve<{ id: string; login: string }>({
         path != "/socket"
       ) {
         const asset = path === "/" ? "index.html" : path.slice(1);
-        if (
-          !/^[\w.-]+\.(html|js|css|woff2|svg|png|ico|webmanifest)$/.test(asset)
-        )
+        if (!/^[\w.-]+\.(html|js|css|svg|png|ico|webmanifest)$/.test(asset))
           return reply({}, 404);
-        const file = Bun.file("dist/" + asset);
-        if (!(await file.exists())) return reply({}, 404);
+        const entry = await loadAsset(asset);
+        const wantsGzip = /(?:^|,)\s*gzip\b/.test(
+          req.headers.get("accept-encoding") || "",
+        );
+        const body = wantsGzip && entry.gzip ? entry.gzip : entry.raw;
+        if (!body) return reply({}, 404);
         const hashed = /-[A-Za-z0-9_-]+\.(js|css)$/.test(asset);
-        return new Response(file, {
+        const type = asset.endsWith(".html")
+          ? "text/html; charset=utf-8"
+          : asset.endsWith(".js")
+            ? "text/javascript; charset=utf-8"
+            : asset.endsWith(".css")
+              ? "text/css; charset=utf-8"
+              : asset.endsWith(".svg")
+                ? "image/svg+xml"
+                : asset.endsWith(".png")
+                  ? "image/png"
+                  : asset.endsWith(".ico")
+                    ? "image/x-icon"
+                    : "application/manifest+json";
+        return new Response(body, {
           headers: {
+            "Content-Type": type,
             ...(hashed
               ? { "Cache-Control": "public, max-age=31536000, immutable" }
               : { "Cache-Control": "no-cache" }),
@@ -105,6 +140,10 @@ const app = Bun.serve<{ id: string; login: string }>({
               ? { "Strict-Transport-Security": "max-age=31536000" }
               : {}),
             "X-Content-Type-Options": "nosniff",
+            ...(wantsGzip && entry.gzip
+              ? { "Content-Encoding": "gzip", Vary: "Accept-Encoding" }
+              : {}),
+            "Content-Length": String(body.byteLength),
           },
         });
       }
@@ -146,14 +185,14 @@ const app = Bun.serve<{ id: string; login: string }>({
         logins.delete(login);
         return reply({}, 200, cookie(""));
       }
-      if (op === "state")
+      if (op === "state") {
+        flushAudit();
         return reply({
           hosts: allowed(),
           keys: keys(),
-          audit: db
-            .query("select * from audit order by rowid desc limit 200")
-            .all(),
+          audit: auditRecent.all(),
         });
+      }
       if (op === "probe") {
         const h = host.omit({ fingerprint: true }).parse(p);
         let fingerprint = "";
@@ -222,7 +261,7 @@ const app = Bun.serve<{ id: string; login: string }>({
       const s = sessions.get(ws.data.id);
       if (!s) return ws.close();
       s.writer = true;
-      ws.send(s.out);
+      ws.send(buffered(s));
       const send = (v: string) => {
         if (ws.send(v) === 0) ws.close();
       };

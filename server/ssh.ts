@@ -152,8 +152,8 @@ type Session = {
   host: string;
   kind: string;
   ch: ClientChannel;
-  out: string;
-  err: string;
+  outBuf: Buffer_;
+  errBuf: Buffer_;
   total: number;
   code: number | null;
   state: string;
@@ -194,17 +194,57 @@ export async function snapshot(s: Session) {
     ).join("\n"),
   };
 }
+// 输出保留窗口用分段缓冲：写入只 append，超过 2 倍上限才合并裁剪（摊还线性），
+// 读取时按需 join。旧实现每片都做 previous+delta 再 slice(-max)，是 O(n^2)。
+// 逻辑保留长度始终是 min(length, max)：超额部分读侧裁掉，与旧 trime 语义一致，
+// 只是物理合并延迟到 2 倍上限，truncated 与游标基准不变。
+type Buffer_ = { parts: string[]; length: number; max: number };
+function bufPush(b: Buffer_, delta: string) {
+  b.parts.push(delta);
+  b.length += delta.length;
+  if (b.length > b.max * 2) {
+    let joined = b.parts.join("").slice(-b.max);
+    if (/[\uDC00-\uDFFF]/.test(joined.charAt(0))) joined = joined.slice(1);
+    b.parts = [joined];
+    b.length = joined.length;
+  }
+}
+function bufText(b: Buffer_) {
+  if (b.parts.length === 1) return b.parts[0]!;
+  const text = b.parts.join("");
+  b.parts = [text];
+  return text;
+}
+function retainedLen(b: Buffer_) {
+  return Math.min(b.length, b.max);
+}
+function retainedText(b: Buffer_) {
+  const text = bufText(b);
+  if (text.length <= b.max) return text;
+  const cut = text.slice(-b.max);
+  return /[\uDC00-\uDFFF]/.test(cut.charAt(0)) ? cut.slice(1) : cut;
+}
+function bufSliceFrom(b: Buffer_, from: number) {
+  // from 为保留窗口内的起始偏移；超出保留长度返回全部（调用方据 total 判 truncated）
+  const text = retainedText(b);
+  return from <= 0 ? text : text.slice(Math.min(from, text.length));
+}
 export function read(s: Session, cursor = 0) {
+  const outLen = retainedLen(s.outBuf),
+    errLen = retainedLen(s.errBuf);
+  const outStart = Math.max(0, cursor - s.total + outLen);
+  // 返回值契约不变：stdout 为游标起的保留文本，stderr 为完整保留文本，
+  // 由 page() 按双游标再切片。这里不预先切片 stderr，避免双重切片错位。
   return {
     ...view(s),
-    stdout: s.out.slice(Math.max(0, cursor - s.total + s.out.length)),
-    stderr: s.err,
-    truncated: cursor < s.total - s.out.length || s.err.length < s.errorTotal,
+    stdout: bufSliceFrom(s.outBuf, outStart),
+    stderr: retainedText(s.errBuf),
+    truncated: cursor < s.total - outLen || errLen < s.errorTotal,
   };
 }
-function tail(previous: string, delta: string, max: number) {
-  const text = (previous + delta).slice(-max);
-  return /[\uDC00-\uDFFF]/.test(text.charAt(0)) ? text.slice(1) : text;
+// Web 终端重连回放用：返回当前保留的 stdout 全文（与旧 s.out 等价）。
+export function buffered(s: Session) {
+  return retainedText(s.outBuf);
 }
 type Position = { cursor?: number; stderrCursor?: number; limit?: number };
 function slice(text: string, total: number, from: number, limit: number) {
@@ -258,21 +298,36 @@ export function waitFor(
     }
     let next = cursor;
     function check() {
-      if (!match && s.kind === "session" && s.total > cursor)
-        return finish("matched");
-      if (
-        match &&
-        s.out.includes(match, Math.max(0, next - s.total + s.out.length))
-      )
-        return finish("matched");
-      if (match) next = Math.max(cursor, s.total - match.length + 1);
-
+      if (!match) {
+        if (s.kind === "session" && s.total > cursor) return finish("matched");
+      } else {
+        // 增量扫描：只扫 [next, total) 与其 match.length-1 的重叠尾巴，
+        // 失败后把 next 推进到 total-match.length+1，下次只扫新增部分。
+        // 扫描下限钳到逻辑保留窗口起点，与旧实现只搜保留文本一致。
+        const from = Math.max(next, s.total - retainedLen(s.outBuf), cursor);
+        if (bufIncludesFrom(s, from, match)) return finish("matched");
+        next = Math.max(cursor, s.total - match.length + 1);
+      }
       if (s.state !== "running") finish("finished");
     }
     s.changed.add(check);
     signal?.addEventListener("abort", abort);
     check();
   });
+}
+// 只提取 [fromTotal, total) 这段窗口：从末尾分段向前收集，长度为重叠+新增，
+// 不 join 整个保留窗口。match 跨越分段边界时靠重叠尾巴覆盖。
+function bufIncludesFrom(s: Session, fromTotal: number, match: string) {
+  // fromTotal 按逻辑总量计；物理分段可能比保留窗口长，下限钳到保留起点后换算物理偏移。
+  const retainedBase = s.total - retainedLen(s.outBuf);
+  const clamped = Math.max(fromTotal, retainedBase);
+  const start = Math.max(0, clamped - (s.total - s.outBuf.length));
+  if (start >= s.outBuf.length) return false;
+  const need = s.outBuf.length - start;
+  let text = "";
+  for (let i = s.outBuf.parts.length - 1; i >= 0 && text.length < need; i--)
+    text = s.outBuf.parts[i]! + text;
+  return text.slice(text.length - need).includes(match);
 }
 export async function start(
   actor: string,
@@ -310,8 +365,8 @@ export async function start(
     host,
     kind,
     ch,
-    out: "",
-    err: "",
+    outBuf: { parts: [], length: 0, max: 524288 },
+    errBuf: { parts: [], length: 0, max: 65536 },
     changed: new Set(),
     errorTotal: 0,
     total: 0,
@@ -334,13 +389,13 @@ export async function start(
     s.last = Date.now();
     s.screen?.write(v);
     s.total += v.length;
-    s.out = tail(s.out, v, 524288);
+    bufPush(s.outBuf, v);
     for (const notify of s.changed) notify();
   });
   ch.stderr.on("data", (v: string) => {
     s.last = Date.now();
     s.errorTotal += v.length;
-    s.err = tail(s.err, v, 65536);
+    bufPush(s.errBuf, v);
     for (const notify of s.changed) notify();
   });
   const stop = () => cancel(s);
@@ -364,24 +419,24 @@ export async function start(
           s.code === null ? "unknown" : s.code === 0 ? "succeeded" : "failed";
       s.last = Date.now();
       if (kind === "job")
-        db.run("insert or replace into jobs values(?,?,?,?)", [
+        jobPutFinal.run(
           s.id,
           actor,
           s.last,
           JSON.stringify({ ...read(s), tracked }),
-        ]);
+        );
       if (kind === "job") sessions.delete(s.id);
       for (const notify of s.changed) notify();
       resolve();
     });
   });
   if (kind === "job")
-    db.run("insert into jobs values(?,?,?,?)", [
+    jobPutStart.run(
       s.id,
       actor,
       s.last,
       JSON.stringify({ ...view(s), tracked, state: "unknown" }),
-    ]);
+    );
   if (kind === "exec") {
     signal?.addEventListener("abort", stop);
     if (signal?.aborted) stop();
@@ -402,12 +457,16 @@ db.run(
   "create table if not exists jobs(id text primary key,actor text,t integer,v text)",
 );
 db.run("update jobs set actor='mcp' where actor not in ('','mcp')");
+const jobPutFinal = db.prepare("insert or replace into jobs values(?,?,?,?)");
+const jobPutStart = db.prepare("insert into jobs values(?,?,?,?)");
+const jobById = db.prepare(
+  "select v from jobs where id=?1 and (actor=?2 or ?2='')",
+);
+const jobUpdate = db.prepare("update jobs set v=? where id=?");
+const jobPrune = db.prepare("delete from jobs where t<?");
+const auditPrune = db.prepare("delete from audit where t<?");
 export async function recover(actor: string, id: string) {
-  const row = db
-    .query<{ v: string }, [string, string]>(
-      "select v from jobs where id=?1 and (actor=?2 or ?2='')",
-    )
-    .get(id, actor);
+  const row = jobById.get(id, actor) as { v: string } | null;
   if (!row) throw Error("任务不存在");
   const job = JSON.parse(row.v) as ReturnType<typeof read> & {
     tracked: boolean;
@@ -429,7 +488,7 @@ export async function recover(actor: string, id: string) {
     ) {
       job.exitCode = Number(result.stdout);
       job.state = job.exitCode === 0 ? "succeeded" : "failed";
-      db.run("update jobs set v=? where id=?", [JSON.stringify(job), id]);
+      jobUpdate.run(JSON.stringify(job), id);
     }
   }
   return job;
@@ -455,8 +514,8 @@ setInterval(() => {
       s.screen?.dispose();
       sessions.delete(s.id);
     }
-  db.run("delete from jobs where t<?", [Date.now() - 30 * 86400000]);
-  db.run("delete from audit where t<?", [Date.now() - 90 * 86400000]);
+  jobPrune.run(Date.now() - 30 * 86400000);
+  auditPrune.run(Date.now() - 90 * 86400000);
 }, 60000).unref();
 export async function files(actor: string, id: string) {
   const c = await connect(actor, target(actor, id));

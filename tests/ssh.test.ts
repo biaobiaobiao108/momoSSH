@@ -33,7 +33,10 @@ const ssh = new Server(
               if (info.command === "wait") return;
               if (info.command === "long")
                 stream.write("中".repeat(4095) + "🌍end");
-              else stream.write("hello");
+              else if (info.command === "overflow") {
+                // 超过 stdout 保留窗口（512KiB）：只应保留尾部
+                stream.write("A".repeat(600000) + "TAILEND");
+              } else stream.write("hello");
               stream.stderr.write("warning");
               stream.exit(3);
               stream.end();
@@ -146,6 +149,15 @@ test("pinned SSH exec and terminal", async () => {
   expect(
     await invoke("read_output", { id: long.id, cursor: 4095, stderrCursor: 7 }),
   ).toMatchObject({ stdout: "🌍end", stderr: "", hasMore: false });
+  // 超过保留窗口：游标从 0 读应 truncated，且分页读尾部与总量一致
+  const overflow = await start("", "local", "exec", "overflow", 5000);
+  expect(overflow).toMatchObject({ truncated: true, hasMore: true });
+  const tailRead = await invoke("read_output", {
+    id: overflow.id,
+    cursor: 600000,
+    stderrCursor: 7,
+  });
+  expect(tailRead).toMatchObject({ stdout: "TAILEND", hasMore: false });
   expect(
     await invoke("exec_batch", { hosts: ["local"], commands: ["one", "two"] }),
   ).toMatchObject([

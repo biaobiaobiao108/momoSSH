@@ -1,22 +1,34 @@
 import React, { useRef, useEffect, useState } from "react";
-import { MergeView } from "@codemirror/merge";
 import { EditorView, basicSetup } from "codemirror";
 import { json } from "@codemirror/lang-json";
 import { Folder, File } from "lucide-react";
 import { ask, toast, leave, dirty } from "./ui";
 import { api, b64decode, b64encode } from "./api";
-function Diff({ before, after }: { before: string; after: string }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const d = new MergeView({
-      parent: ref.current!,
-      a: { doc: before, extensions: [EditorView.editable.of(false)] },
-      b: { doc: after, extensions: [EditorView.editable.of(false)] },
-    });
-    return () => d.destroy();
-  }, [before, after]);
-  return <div className="editor" ref={ref} />;
-}
+// MergeView 仅在保存确认时使用，动态加载避免浏览目录时拉取合并视图代码
+const Diff = React.lazy(async () => {
+  const { MergeView } = await import("@codemirror/merge");
+  const { EditorView: EV } = await import("codemirror");
+  return {
+    default: function Diff({
+      before,
+      after,
+    }: {
+      before: string;
+      after: string;
+    }) {
+      const ref = useRef<HTMLDivElement>(null);
+      useEffect(() => {
+        const d = new MergeView({
+          parent: ref.current!,
+          a: { doc: before, extensions: [EV.editable.of(false)] },
+          b: { doc: after, extensions: [EV.editable.of(false)] },
+        });
+        return () => d.destroy();
+      }, [before, after]);
+      return <div className="editor" ref={ref} />;
+    },
+  };
+});
 export function Files({ host }: { host: string }) {
   const [query, setQuery] = useState(""),
     [sort, Sort] = useState("名称"),
@@ -205,7 +217,9 @@ export function Files({ host }: { host: string }) {
                     "确认保存修改？",
                     undefined,
                     ["保存"],
-                    <Diff before={file.data} after={data} />,
+                    <React.Suspense fallback={null}>
+                      <Diff before={file.data} after={data} />
+                    </React.Suspense>,
                   ))
                 )
                   return;

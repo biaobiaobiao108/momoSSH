@@ -29,10 +29,15 @@ import {
 } from "lucide-react";
 import { api, type Tab, type Host, type State, type Prefs } from "./api";
 import { Modal, ask, copy, dirty, leave, toast } from "./ui";
-import { Shell } from "./Shell";
-import { Files } from "./Files";
 import { Jobs, Audit } from "./Records";
 import "./style.css";
+// 终端与文件管理器按需加载：首页不拉 xterm/CodeMirror
+const Shell = React.lazy(() =>
+  import("./Shell").then((m) => ({ default: m.Shell })),
+);
+const Files = React.lazy(() =>
+  import("./Files").then((m) => ({ default: m.Files })),
+);
 const pages = {
   设备与会话: PanelsTopLeft,
   终端: Terminal,
@@ -782,17 +787,21 @@ function App() {
                     </button>
                   )}
                   {!offline.includes(t.id) && (
-                    <Shell
-                      tab={t}
-                      account={hosts.find((h) => h.id === t.host)?.username}
-                      previews={previews.current}
-                      prefs={prefs}
-                      lost={() => {
-                        setOffline((o) => [...o, t.id]);
-                        previews.current.delete(t.id);
-                        void reload();
-                      }}
-                    />
+                    <React.Suspense
+                      fallback={<div className="status">连接中</div>}
+                    >
+                      <Shell
+                        tab={t}
+                        account={hosts.find((h) => h.id === t.host)?.username}
+                        previews={previews.current}
+                        prefs={prefs}
+                        lost={() => {
+                          setOffline((o) => [...o, t.id]);
+                          previews.current.delete(t.id);
+                          void reload();
+                        }}
+                      />
+                    </React.Suspense>
                   )}
                 </div>
               ))}
@@ -806,7 +815,9 @@ function App() {
             .filter((id) => hosts.some((h) => h.id === id))
             .map((id) => (
               <div key={id} className="fileWrap" hidden={id !== shown}>
-                <Files host={id} />
+                <React.Suspense fallback={<div className="skeleton" />}>
+                  <Files host={id} />
+                </React.Suspense>
               </div>
             ))}
           {page === "文件" && !target && <section>请在工具栏选择设备</section>}

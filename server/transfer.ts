@@ -121,14 +121,26 @@ export async function readRange(
   if (bytes.length) {
     const handle = await cb<Buffer>((done) => f.open(path, "r", done));
     try {
-      let pos = 0;
-      while (pos < bytes.length) {
-        const count = await cb<number>((done) =>
-          f.read(handle, bytes, pos, bytes.length - pos, offset + pos, done),
+      // 并行分段读：每段独立按 position 读取，互不依赖；
+      // ssh2 每个请求自动分配 request-id，可并发在途。
+      const SEG = 262144;
+      const segments: Promise<void>[] = [];
+      for (let base = 0; base < bytes.length; base += SEG) {
+        segments.push(
+          (async () => {
+            const end = Math.min(bytes.length, base + SEG);
+            let pos = base;
+            while (pos < end) {
+              const count = await cb<number>((done) =>
+                f.read(handle, bytes, pos, end - pos, offset + pos, done),
+              );
+              if (!count) throw Error("文件在读取中发生变化");
+              pos += count;
+            }
+          })(),
         );
-        if (!count) throw Error("文件在读取中发生变化");
-        pos += count;
       }
+      await Promise.all(segments);
     } finally {
       await cb<void>((done) => f.close(handle, done));
     }

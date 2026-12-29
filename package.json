@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "bun run build && bun --watch server/index.ts",
-    "build": "rm -rf dist && bun build app/index.html --outdir dist --minify --external '/*' && cp app/public/* dist/",
+    "build": "rm -rf dist && bun build app/index.html --outdir dist --minify --splitting --external '/*' && cp app/public/* dist/ && bun -e \"for(const f of new Bun.Glob('dist/*.js').scanSync()){if(!f.endsWith('.gz'))await Bun.write(f+'.gz',Bun.gzipSync(await Bun.file(f).bytes()))} for(const f of new Bun.Glob('dist/*.css').scanSync()){if(!f.endsWith('.gz'))await Bun.write(f+'.gz',Bun.gzipSync(await Bun.file(f).bytes()))}\"",
     "typecheck": "bun check --no-script",
     "lint": "bun lint --no-script server app tests",
     "fmt": "bun fmt --no-script server app tests",

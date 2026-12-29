@@ -82,9 +82,12 @@ export function Jobs({ host }: { host: string }) {
         }
       } finally {
         if (alive)
-          t = setTimeout(() => {
-            void poll();
-          }, 3000);
+          t = setTimeout(
+            () => {
+              void poll();
+            },
+            document.hidden ? 15000 : 3000,
+          );
       }
     }
     setLog("");

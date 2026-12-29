@@ -38,6 +38,7 @@ export function Shell({
     t.loadAddon(fit);
     t.open(ref.current!);
     const ws = new WebSocket("/socket?id=" + tab.id);
+    const encoder = new TextEncoder();
     function resize() {
       if (ref.current?.clientWidth && ws.readyState === 1) {
         fit.fit();
@@ -67,11 +68,11 @@ export function Shell({
       closed.current();
     };
     send.current = (d) => {
-      if (ws.readyState === 1) ws.send(new TextEncoder().encode(d));
+      if (ws.readyState === 1) ws.send(encoder.encode(d));
       t.focus();
     };
     t.onData((d) => {
-      if (ws.readyState === 1) ws.send(new TextEncoder().encode(d));
+      if (ws.readyState === 1) ws.send(encoder.encode(d));
     });
     const ob = new ResizeObserver(resize);
     window.addEventListener("resize", resize);
