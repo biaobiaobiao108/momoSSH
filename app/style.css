@@ -368,6 +368,36 @@ section {
   padding: 24px clamp(22px, 4vw, 72px);
   animation: enter var(--move) var(--ease);
 }
+.workspace span.tab {
+  height: 32px;
+  padding-left: 8px;
+  color: var(--muted);
+  border-radius: 9px 9px 0 0;
+}
+.workspace span.tab.selected {
+  color: var(--ink);
+  background: var(--soft);
+}
+.workspace .thost {
+  min-height: 28px;
+  padding: 2px 6px;
+  font-weight: 600;
+}
+.workspace .tx {
+  width: 26px;
+  min-height: 26px;
+  padding: 0;
+  opacity: 0;
+  color: var(--muted);
+}
+.workspace .tx svg {
+  width: 14px;
+  height: 14px;
+}
+.workspace span.tab:hover .tx,
+.workspace span.tab.selected .tx {
+  opacity: 0.8;
+}
 .sub {
   margin: 6px 0 14px;
 }
@@ -645,7 +675,9 @@ section > header,
   flex: none;
 }
 .workspace > header {
-  padding-inline: 14px;
+  padding: 5px 10px 0;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
 }
 .workspace span {
   display: flex;
@@ -662,7 +694,7 @@ section > header,
 }
 .pane {
   background: var(--term-bg);
-  padding: 8px;
+  padding: 6px 8px 8px;
   animation: fade var(--move);
 }
 .shell {
@@ -674,6 +706,35 @@ section > header,
   color: var(--term-status);
   font: 12px monospace;
   padding: 8px;
+}
+.thead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 2px 6px;
+  color: var(--term-status);
+  font: 12px monospace;
+  cursor: pointer;
+}
+.thead b {
+  color: var(--term-ink);
+  font-weight: 600;
+}
+.thead .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid var(--term-status);
+  flex: none;
+}
+.thead .dot.on {
+  background: var(--mint);
+  border-color: var(--mint);
+}
+.thead .tsize {
+  margin-left: auto;
+  color: var(--muted);
 }
 .keys {
   display: none;
@@ -931,6 +992,14 @@ pre {
 .desk:has(> .grip) > .workspace,
 .panes:has(> .grip) > .front {
   flex: 0 0 var(--ratio);
+}
+.panes .left {
+  order: 0;
+  flex: 0 0 var(--ratio);
+}
+.panes .right {
+  order: 2;
+  flex: 1 1 auto;
 }
 dialog code {
   overflow-wrap: anywhere;

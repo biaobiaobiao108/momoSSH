@@ -17,6 +17,7 @@ export function Shell({
   account?: string;
 }) {
   const term = useRef<Terminal | null>(null);
+  const refit = useRef<() => void>(() => {});
   const [status, set] = useState("连接中");
   const [size, setSize] = useState("");
   const closed = useRef(lost);
@@ -29,12 +30,16 @@ export function Shell({
       css.getPropertyValue(name).trim() || fallback;
     const t = new Terminal({
       cursorBlink: true,
-      fontSize: 14,
-      fontFamily: "ui-monospace,monospace",
+      cursorStyle: prefs.cursor,
+      fontSize: prefs.size,
+      lineHeight: prefs.line,
+      fontFamily:
+        '"Cascadia Mono","Cascadia Code",Consolas,"JetBrains Mono",ui-monospace,monospace',
       theme: {
         background: token("--term-bg", "#11161d"),
         foreground: "#dae4eb",
         cursor: token("--term-cursor", "#5ee2c1"),
+        cursorAccent: token("--term-bg", "#11161d"),
       },
     });
     const fit = new FitAddon();
@@ -50,6 +55,7 @@ export function Shell({
         ws.send(t.cols + "," + t.rows);
       }
     }
+    refit.current = resize;
     ws.onopen = () => {
       set("已连接");
       resize();
@@ -95,6 +101,8 @@ export function Shell({
       ws.close();
       t.dispose();
     };
+    // prefs 初值只用于构造，后续变化由单独 effect 更新 options
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.id, previews]);
   useEffect(() => {
     if (term.current) {
@@ -103,15 +111,25 @@ export function Shell({
         lineHeight: prefs.line,
         cursorStyle: prefs.cursor,
       };
-      window.dispatchEvent(new Event("resize"));
+      refit.current();
     }
   }, [prefs]);
   return (
     <>
-      <div className="status">
-        {account && account + "@"}
-        {tab.host} · {status}
-        {size ? " · " + size : ""}
+      <div
+        className="thead"
+        onPointerDown={(e) => {
+          e.preventDefault();
+          term.current?.focus();
+        }}
+      >
+        <span className={"dot" + (status === "已连接" ? " on" : "")} />
+        <b>
+          {account && account + "@"}
+          {tab.host}
+        </b>
+        <span>{status}</span>
+        {size && <span className="tsize">{size}</span>}
       </div>
       <div className="shell" ref={ref} />
       <div className="keys">

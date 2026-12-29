@@ -63,7 +63,7 @@ function Grip({ axis }: { axis: "x" | "y" }) {
   function set(el: HTMLElement, n: number) {
     el.parentElement!.style.setProperty(
       "--ratio",
-      Math.min(76, Math.max(24, n)) + "%",
+      Math.min(90, Math.max(10, n)) + "%",
     );
   }
   return (
@@ -110,13 +110,14 @@ function App() {
     [collapsed, setCollapsed] = useState(false),
     [mobile, setMobile] = useState(false),
     [split, setSplit] = useState(""),
+    [partnerId, setPartnerId] = useState(""),
     [side, setSide] = useState(false),
     [offline, setOffline] = useState<string[]>([]),
     [prefs, setPrefs] = useState<Prefs>(() => ({
       theme: "system",
       size: 14,
       line: 1.25,
-      cursor: "block",
+      cursor: "bar",
       compact: false,
       reduce: false,
       list: false,
@@ -721,16 +722,28 @@ function App() {
           <div className="workspace" hidden={page !== "终端"}>
             <header>
               {tabs.map((t) => (
-                <span key={t.id} className={active === t.id ? "selected" : ""}>
+                <span
+                  key={t.id}
+                  className={"tab" + (active === t.id ? " selected" : "")}
+                >
                   <button
+                    className="thost"
                     onClick={() => {
-                      setActive(t.id);
+                      if (split && t.id === partnerId) {
+                        setPartnerId(active);
+                        setActive(t.id);
+                      } else if (split && t.id !== active) {
+                        setPartnerId(t.id);
+                      } else {
+                        setActive(t.id);
+                      }
                       setHost(t.host);
                     }}
                   >
                     {t.host}
                   </button>
                   <button
+                    className="tx"
                     aria-label="关闭标签"
                     onClick={async () => {
                       const b = await ask(t.host, undefined, [
@@ -742,9 +755,18 @@ function App() {
                       if (b === "结束会话")
                         await api("close_session", { id: t.id });
                       setTabs(tabs.filter((x) => x !== t));
+                      if (partnerId === t.id) {
+                        setPartnerId("");
+                        setSplit("");
+                      }
                       if (active === t.id) {
-                        const next = tabs.find((x) => x !== t);
+                        const rest = tabs.filter((x) => x.id !== t.id);
+                        const next =
+                          rest.find((x) => x.id === partnerId) || rest[0];
+                        const restPartner = rest.find((x) => x.id !== next?.id);
                         setActive(next?.id || "");
+                        setPartnerId(restPartner?.id || "");
+                        if (!restPartner) setSplit("");
                         if (next) setHost(next.host);
                       }
                     }}
@@ -759,11 +781,15 @@ function App() {
                 文件
               </button>
               <button
-                onClick={() =>
-                  setSplit(
-                    split === "" ? "row" : split === "row" ? "column" : "",
-                  )
-                }
+                disabled={!tabs.some((x) => x.id !== active)}
+                onClick={() => {
+                  if (split) {
+                    setSplit("");
+                  } else {
+                    setSplit("row");
+                    setPartnerId(tabs.find((x) => x.id !== active)?.id || "");
+                  }
+                }}
               >
                 <Columns2 />
                 分屏
@@ -781,10 +807,14 @@ function App() {
                 <div
                   key={t.id}
                   hidden={
-                    active !== t.id &&
-                    (!split || tabs.find((x) => x.id !== active)?.id !== t.id)
+                    split
+                      ? t.id !== active && t.id !== partnerId
+                      : active !== t.id
                   }
-                  className={"pane " + (t.id === active ? "front" : "back")}
+                  className={
+                    "pane " +
+                    (split ? (t.id === active ? "left" : "right") : "")
+                  }
                   onPointerDown={() => setHost(t.host)}
                 >
                   {offline.includes(t.id) && (
@@ -811,9 +841,7 @@ function App() {
                   )}
                 </div>
               ))}
-              {split && tabs.length > 1 && (
-                <Grip axis={split === "row" ? "x" : "y"} />
-              )}
+              {!!split && !!partnerId && <Grip axis="x" />}
             </div>
           </div>
           {page === "终端" && shown && <Grip axis="x" />}
