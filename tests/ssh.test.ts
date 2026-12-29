@@ -17,6 +17,7 @@ const store = await import("../server/store");
 const { connect, start, reset, sessions, read } = await import("../server/ssh");
 let sftpCount = 0;
 const ptyExecs: string[] = [];
+const decodedCommands: string[] = [];
 let pwshAvailable = true;
 const ssh = new Server(
   { hostKeys: [utils.generateKeyPairSync("rsa", { bits: 2048 }).private] },
@@ -46,6 +47,18 @@ const ssh = new Server(
               ) {
                 const stream = accept();
                 if (chPty) ptyExecs.push(info.command);
+                const encoded = /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(
+                  info.command,
+                );
+                if (encoded) {
+                  decodedCommands.push(
+                    Buffer.from(encoded[1]!, "base64").toString("utf16le"),
+                  );
+                  stream.write("PSOUT");
+                  stream.exit(0);
+                  stream.end();
+                  return;
+                }
                 if (info.command.includes("-Command exit")) {
                   const missingPwsh =
                     !pwshAvailable && info.command.startsWith("pwsh ");
@@ -187,11 +200,31 @@ test("pinned SSH exec and terminal", async () => {
   // pwsh 不可用时回退 powershell
   ptyExecs.length = 0;
   pwshAvailable = false;
+  reset(new Set(["winpc"]));
   const winId2 = (await start("", "winpc", "session", "", 0)).id;
   expect(ptyExecs).toEqual(["powershell -NoLogo"]);
   sessions.get(winId2)!.ch.destroy();
   store.remove("host", "winpc");
   pwshAvailable = true;
+  // exec 路径同样走 pwsh 并以 EncodedCommand 包装，解码后与原命令一致
+  store.put("host", { ...h, id: "winpc", os: "Windows 11 & WSL" });
+  decodedCommands.length = 0;
+  const winExec = await start("", "winpc", "exec", "Write-Output 你好", 5000);
+  expect(winExec).toMatchObject({ stdout: "PSOUT", exitCode: 0 });
+  expect(decodedCommands).toHaveLength(1);
+  expect(decodedCommands[0]).toContain("Write-Output 你好");
+  expect(decodedCommands[0]).toContain("$LASTEXITCODE");
+  // pwsh 不可用时 exec 回退 powershell 同样包装
+  pwshAvailable = false;
+  decodedCommands.length = 0;
+  // 缓存按连接 5 分钟：换新连接以绕过缓存（reset 后重新连接才会重新探测）
+  reset(new Set(["winpc"]));
+  const winExec2 = await start("", "winpc", "exec", "Get-Date", 5000);
+  expect(winExec2).toMatchObject({ stdout: "PSOUT" });
+  expect(decodedCommands).toHaveLength(1);
+  expect(decodedCommands[0]).toContain("Get-Date");
+  pwshAvailable = true;
+  store.remove("host", "winpc");
   const { invoke, mcp } = await import("../server/tools");
   const actor = "mcp";
   const handler = mcp();

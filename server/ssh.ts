@@ -408,6 +408,74 @@ function bufIncludesFrom(
   return typeof match === "string" ? tail.includes(match) : match.test(tail);
 }
 const opening = new Map<string, number>();
+// Windows 设备的 OpenSSH 默认 Shell 常是 cmd，且控制台代码页为 936（GBK），
+// 中文输出会乱码。系统标记为 Windows/PowerShell 的设备先探测 pwsh(7)，不可用回退
+// powershell(5.1)，两者都不可用则按原命令走默认 Shell。探测结果按连接缓存 5 分钟。
+const winShellCache = new WeakMap<
+  Client,
+  { at: number; os: string; shell?: string }
+>();
+export const WIN_SHELL_TTL_MS = 300000;
+export function isWindowsOs(os: string) {
+  return /windows|powershell/i.test(os);
+}
+async function execOk(c: Client, command: string) {
+  return new Promise<boolean>((resolve) => {
+    c.exec(command, (e, stream) => {
+      if (e || !stream) return resolve(false);
+      let code: number | null = null;
+      const timer = setTimeout(() => {
+        stream.destroy();
+        resolve(false);
+      }, 5000);
+      const finish = (ok: boolean) => {
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      stream.on("exit", (v: number | null) => {
+        code = v;
+      });
+      stream.once("error", () => finish(false));
+      stream.once("close", () => finish(code === 0));
+      // 无 data 监听时流处于暂停态，close 不触发；resume 丢弃探测输出
+      stream.resume();
+    });
+  });
+}
+export async function winShell(
+  c: Client,
+  os: string,
+): Promise<string | undefined> {
+  if (!isWindowsOs(os)) return undefined;
+  const hit = winShellCache.get(c);
+  if (hit && hit.os === os && Date.now() - hit.at < WIN_SHELL_TTL_MS)
+    return hit.shell;
+  let shell: string | undefined;
+  for (const [probe, exe] of [
+    ["pwsh -NoLogo -Command exit", "pwsh"],
+    ["powershell -NoLogo -Command exit", "powershell"],
+  ] as const) {
+    if (await execOk(c, probe).catch(() => false)) {
+      shell = exe;
+      break;
+    }
+  }
+  winShellCache.set(c, { at: Date.now(), os, shell });
+  return shell;
+}
+// 把命令包进选定 Shell：-EncodedCommand（UTF-16LE base64）绕过引号与代码页问题；
+// $LASTEXITCODE 透传原生命令退出码，PowerShell 自身错误（$? 为假）归一为 1。
+export function wrapWindowsCommand(shell: string, command: string) {
+  const wrapped =
+    command +
+    "\nif (-not $?) { exit 1 }\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }";
+  const encoded = Buffer.from(wrapped, "utf16le").toString("base64");
+  return (
+    shell +
+    " -NoLogo -NonInteractive -OutputEncoding UTF8 -EncodedCommand " +
+    encoded
+  );
+}
 export async function start(
   actor: string,
   host: string,
@@ -438,6 +506,10 @@ export async function start(
     if (tracked) {
       const script = command.replaceAll("'", "'\\''");
       command = `umask 077; d="$HOME/.momo-ssh/jobs/${id}"; mkdir -p "$d" || exit 125; (sh -c '${script}'); rc=$?; printf '%s' "$rc" > "$d/status"; exit "$rc"`;
+    }
+    if (kind !== "session" && isWindowsOs(device.os)) {
+      const shell = await winShell(c, device.os).catch(() => undefined);
+      if (shell) command = wrapWindowsCommand(shell, command);
     }
     target(host);
     signal?.throwIfAborted();
@@ -555,49 +627,17 @@ export async function start(
   }
   return view(s);
 }
-// Windows 设备的默认 Shell 常是 cmd，交互不便；交互会话且系统标记为 Windows 时先探测，
-// 优先开 pwsh(7)，不可用回退 powershell(5.1)，再回退服务端默认 Shell。
-// exec/job 不走此路径，普通命令仍由远端默认 Shell 执行。
-async function execOk(c: Client, command: string) {
-  return new Promise<boolean>((resolve) => {
-    c.exec(command, (e, stream) => {
-      if (e || !stream) return resolve(false);
-      let code: number | null = null;
-      const timer = setTimeout(() => {
-        stream.destroy();
-        resolve(false);
-      }, 5000);
-      const finish = (ok: boolean) => {
-        clearTimeout(timer);
-        resolve(ok);
-      };
-      stream.on("exit", (v: number | null) => {
-        code = v;
-      });
-      stream.once("error", () => finish(false));
-      stream.once("close", () => finish(code === 0));
-      // 无 data 监听时流处于暂停态，close 不触发；resume 丢弃探测输出
-      stream.resume();
-    });
-  });
-}
+// 交互会话用 winShell() 的结果开对应 Shell；探测失败则回退服务端默认 Shell。
 export function openShell(
   c: Client,
   os: string,
   done: (e: Error | null | undefined, v: ClientChannel) => void,
 ) {
   const opts = { term: "xterm-256color", cols: 100, rows: 30 };
-  if (!/windows|powershell/i.test(os)) return void c.shell(opts, done);
+  if (!isWindowsOs(os)) return void c.shell(opts, done);
   void (async () => {
-    // 探测命令自带退出（-Command exit），不依赖 stdin EOF；正式会话再开交互命令。
-    const candidates: [string, string][] = [
-      ["pwsh -NoLogo -Command exit", "pwsh -NoLogo"],
-      ["powershell -NoLogo -Command exit", "powershell -NoLogo"],
-    ];
-    for (const [probe, command] of candidates) {
-      const ok = await execOk(c, probe).catch(() => false);
-      if (ok) return void c.exec(command, { pty: opts }, done);
-    }
+    const shell = await winShell(c, os).catch(() => undefined);
+    if (shell) return void c.exec(shell + " -NoLogo", { pty: opts }, done);
     c.shell(opts, done);
   })();
 }
