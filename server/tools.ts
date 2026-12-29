@@ -4,6 +4,7 @@ import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { pipeline } from "node:stream/promises";
 import { allowed, audit, db, hash, name, grants } from "./store";
+import packageJson from "../package.json";
 import {
   connect,
   page,
@@ -769,7 +770,7 @@ export function mcp(actor: string, origin: string) {
       {
         name: "momo-ssh",
         title: "MoMo SSH",
-        version: "1.0.0",
+        version: packageJson.version,
         icons: [
           {
             src: origin + "/icon-192.png",
