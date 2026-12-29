@@ -803,6 +803,21 @@ test("pinned SSH exec and terminal", async () => {
       expect(readdirSync(dir)).toContain(userFile);
       expect(readFileSync(dir + "/" + userFile, "utf8")).toBe("user-data");
       expect(readdirSync(dir + "/.momo-tmp")).not.toContain(orphan);
+      // 已有专用目录权限被放宽时，ensureTmpDir 在下一次上传时修正为 0700
+      const { chmodSync: chmodDir } = await import("node:fs");
+      chmodDir(dir + "/.momo-tmp", 0o755);
+      expect(
+        (await import("node:fs")).statSync(dir + "/.momo-tmp").mode & 0o777,
+      ).toBe(0o755);
+      await invoke("upload_chunk", {
+        host,
+        path: "after-chmod",
+        offset: 0,
+        data: "YQ==",
+      });
+      expect(
+        (await import("node:fs")).statSync(dir + "/.momo-tmp").mode & 0o777,
+      ).toBe(0o700);
       await expect(
         invoke("edit_file", {
           host,

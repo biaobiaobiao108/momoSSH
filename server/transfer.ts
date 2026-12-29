@@ -77,6 +77,17 @@ async function ensureTmpDir(f: SFTPWrapper, path: string) {
   const st = await cb<Stats>((done) => f.lstat(dir, done));
   if (st.isSymbolicLink() || !st.isDirectory())
     throw Error("临时目录不可用，请先清理目标目录下的 .momo-tmp");
+  // 已有目录（用户预置或旧 umask 建成）权限不对时修正为 0700，保证专用目录不被同组/其他
+  // 用户枚举；修正失败即拒绝本轮上传，不静默降级继续写临时文件。
+  if ((st.mode & 0o777) !== 0o700) {
+    try {
+      await cb<void>((done) => f.chmod(dir, 0o700, done));
+    } catch {
+      throw Error(
+        "临时目录权限无法修正为 0700，请先清理目标目录下的 .momo-tmp",
+      );
+    }
+  }
   return dir;
 }
 async function sweepOrphanDir(f: SFTPWrapper, path: string, now: number) {
