@@ -429,64 +429,10 @@ function bufIncludesFrom(
 }
 const opening = new Map<string, number>();
 // Windows 设备要求系统版 pwsh（7）已安装并设为 SSH 默认 Shell
-// （HKLM\SOFTWARE\OpenSSH\DefaultShell），见 README。不再探测、不用
-// powershell(5.1) 回退，也不再经 cmd + chcp 65001 启动交互 Shell：
-// 默认 Shell 即 pwsh，中文与代码页问题由其 UTF-8 输出自然避免。
+// （HKLM\SOFTWARE\OpenSSH\DefaultShell），见 README。命令原生直发，
+// 退出码与双流均为 pwsh 原生语义（与本地终端一致，不做归一或转发）。
 export function isWindowsOs(os: string) {
   return /windows|powershell/i.test(os);
-}
-// 非交互 Windows 命令经父子两层执行。父层只跑命令转发：经 stdin 收用户命令落临时文件，
-// 用 Start-Process 拉起同名 Shell 子进程并重定向双流，结果读出后写回真实流、透传子进程
-// 退出码。用户命令走 stdin 不进命令行，EncodedCommand 内容不随命令增长，避开 cmd.exe
-// 8191 字符上限。子层以 [scriptblock]::Create(stdin) 执行：错误重定向父层给定的临时文件
-// （exit 后内容仍在，父层补回 stderr），Write-Host(6>) 同理收为主层 stdout 尾部。
-// $? 与 $LASTEXITCODE 在同一 try 内紧跟调用保存。退出码规则：非零原生码优先；原生码
-// 为 0 但期间写过错误或 $? 为假则归一 1（原生成功不覆盖后续 Write-Error）；原生 0 保持 0。
-// 子进程 stderr 偶发 CLIXML 头尾，父层先按 "#< CLIXML" 头与最后一个 "<Objs " 标记剥离
-// 再拼接错误文件。父层须设 ProgressPreference 静默：Remove-Item 等进展记录会被宿主在
-// 退出时成帧并吞掉同流先写内容，设为 SilentlyContinue 后消除。
-// 实时日志未采用的实测依据（pwsh 7.7.1）：单层 -OutputFormat Text 能实时透传 stdout，
-// 但用户 exit 时错误/Host 文件无人回放，且结尾错误写出在 5.1 上被宿主丢失；父层异步泵
-// 与轮询泵则超 8191 上限或时序不可靠。两层方案代价是输出缓冲到命令结束，exit 路径上
-// 流内顺序为 stdout 先、回放的 stderr 后。-OutputEncoding 不是启动参数，带上会以 64 退出。
-const winInnerHead =
-  "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$ErrorView='ConciseView';$ProgressPreference='SilentlyContinue';$global:LASTEXITCODE=$null\n" +
-  "$ef=$env:ME;if(-not $ef){$ef=[IO.Path]::GetTempFileName()}\n" +
-  "$hf=$env:MH;if(-not $hf){$hf=[IO.Path]::GetTempFileName()}\n" +
-  "$m=[IO.MemoryStream]::new();[Console]::OpenStandardInput().CopyTo($m);$t=[Text.Encoding]::UTF8.GetString($m.ToArray())\n" +
-  "$ok=$true;$rc=$null\n" +
-  "try{$s=[scriptblock]::Create($t);& $s 2>$ef 6>$hf;$ok=$?;$rc=$LASTEXITCODE}catch{$ok=$false;$rc=$LASTEXITCODE;$_|Out-String|Add-Content $ef -Encoding utf8}\n" +
-  "$he=(Get-Item $ef).Length-gt 0;if($he){$ok=$false}\n";
-const winExitRule =
-  "if($null-ne $rc -and $rc -ne 0){exit $rc}if(-not $ok){exit 1}if($null-ne $rc){exit $rc}";
-export function wrapWindowsCommand(shell: string, command: string) {
-  const enc = (s: string) => Buffer.from(s, "utf16le").toString("base64");
-  const childEncoded = enc(winInnerHead + winExitRule);
-  const outer =
-    "$ErrorActionPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue'\n" +
-    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n" +
-    "$a=[IO.Path]::GetTempFileName();$b=[IO.Path]::GetTempFileName();$c=[IO.Path]::GetTempFileName();$d=[IO.Path]::GetTempFileName();$f=[IO.Path]::GetTempFileName();$env:ME=$c;$env:MH=$d\n" +
-    "$m=[IO.MemoryStream]::new();[Console]::OpenStandardInput().CopyTo($m);[IO.File]::WriteAllBytes($f,$m.ToArray())\n" +
-    "$p=Start-Process " +
-    shell +
-    " -ArgumentList '-NoLogo','-NonInteractive','-EncodedCommand','" +
-    childEncoded +
-    "' -RedirectStandardInput $f -RedirectStandardOutput $a -RedirectStandardError $b -Wait -PassThru\n" +
-    "$o=[IO.File]::ReadAllText($a,[Text.Encoding]::UTF8);$e=[IO.File]::ReadAllText($b,[Text.Encoding]::UTF8)\n" +
-    "if($e.StartsWith('#< CLIXML')){$e=$e.Substring($e.IndexOf(\"`n\")+1);$i=$e.LastIndexOf('<Objs ');if($i-ge 0){$e=$e.Substring(0,$i)}}\n" +
-    "$e+=[IO.File]::ReadAllText($c,[Text.Encoding]::UTF8);$o+=[IO.File]::ReadAllText($d,[Text.Encoding]::UTF8)\n" +
-    "Remove-Item $a,$b,$c,$d,$f -Force -ErrorAction SilentlyContinue\n" +
-    "if($o){[Console]::Out.Write($o)}if($e){[Console]::Error.Write($e)}exit ([int]$p.ExitCode)";
-  return {
-    // 末尾 exit $LASTEXITCODE：sshd 以默认 Shell 的 -Command 执行本行，嵌套 pwsh
-    // 非零退出只会让父 Shell 以 1 结束，不透传退出码；显式转发 $LASTEXITCODE 恢复原码。
-    command:
-      shell +
-      " -NoLogo -NonInteractive -EncodedCommand " +
-      enc(outer) +
-      ";exit $LASTEXITCODE",
-    stdin: command,
-  };
 }
 export async function start(
   actor: string,
@@ -510,7 +456,7 @@ export async function start(
     throw Error("会话数量已达上限");
   opening.set(actor, count + 1);
   const id = token();
-  const tracked = kind === "job" && !/windows|powershell/i.test(device.os);
+  const tracked = kind === "job" && !isWindowsOs(device.os);
   let ch: ClientChannel;
   try {
     const c = await connect(actor, device);
@@ -519,18 +465,11 @@ export async function start(
       const script = command.replaceAll("'", "'\\''");
       command = `umask 077; d="$HOME/.momo-ssh/jobs/${id}"; mkdir -p "$d" || exit 125; (sh -c '${script}'); rc=$?; printf '%s' "$rc" > "$d/status"; exit "$rc"`;
     }
-    let stdin: string | undefined;
-    if (kind !== "session" && isWindowsOs(device.os)) {
-      const wrapped = wrapWindowsCommand("pwsh", command);
-      command = wrapped.command;
-      stdin = wrapped.stdin;
-    }
     target(host);
     signal?.throwIfAborted();
     ch = await channel<ClientChannel>(c, (done) =>
       kind === "session" ? openShell(c, done) : c.exec(command, done),
     );
-    if (stdin !== undefined) ch.stdin.end(Buffer.from(stdin, "utf8"));
   } finally {
     const remaining = opening.get(actor)! - 1;
     if (remaining) opening.set(actor, remaining);

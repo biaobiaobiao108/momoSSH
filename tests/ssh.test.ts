@@ -18,9 +18,6 @@ const store = await import("../server/store");
 const { connect, start, reset, sessions, read } = await import("../server/ssh");
 let sftpCount = 0;
 const ptyExecs: string[] = [];
-const decodedCommands: string[] = [];
-const stdinCommands: string[] = [];
-const rawWrappedCommands: string[] = [];
 const ssh = new Server(
   { hostKeys: [utils.generateKeyPairSync("rsa", { bits: 2048 }).private] },
   (c) => {
@@ -43,45 +40,6 @@ const ssh = new Server(
               ch.once("close", () => child.kill());
             })
             .on("exec", (accept, _reject, info) => {
-              if (info.command.startsWith("pwsh ")) {
-                const stream = accept();
-                if (chPty) ptyExecs.push(info.command);
-                const encoded = /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(
-                  info.command,
-                );
-                if (encoded) {
-                  rawWrappedCommands.push(info.command);
-                  const outerScript = Buffer.from(
-                    encoded[1]!,
-                    "base64",
-                  ).toString("utf16le");
-                  const innerEncoded =
-                    /-EncodedCommand','([A-Za-z0-9+/=]+)'/.exec(outerScript);
-                  decodedCommands.push(
-                    innerEncoded
-                      ? Buffer.from(innerEncoded[1]!, "base64").toString(
-                          "utf16le",
-                        )
-                      : outerScript,
-                  );
-                  const chunks: Buffer[] = [];
-                  stream.on("data", (b: Buffer) => chunks.push(b));
-                  stream.on("end", () => {
-                    stdinCommands.push(Buffer.concat(chunks).toString("utf8"));
-                    stream.write("PSOUT");
-                    stream.exit(0);
-                    stream.end();
-                  });
-                  return;
-                }
-                stream.write("PS>\r\n");
-                stream.on("data", (b: Buffer) => stream.write(b));
-                stream.on("end", () => {
-                  stream.exit(0);
-                  stream.end();
-                });
-                return;
-              }
               const stream = accept();
               if (chPty) ptyExecs.push(info.command);
               if (info.command === "wait") return;
@@ -201,55 +159,14 @@ test("pinned SSH exec and terminal", async () => {
   expect(read(sessions.get(winId)!).stdout).toContain("hello-win-session");
   sessions.get(winId)!.ch.destroy();
   store.remove("host", "winpc");
-  // exec 路径同样走 pwsh 并以 EncodedCommand 包装，解码后与原命令一致
+  // Windows 非交互命令原生直发：与普通设备同走 exec 路径，不再包装
   store.put("host", { ...h, id: "winpc", os: "Windows 11 & WSL" });
-  decodedCommands.length = 0;
-  stdinCommands.length = 0;
   const winExec = await start("", "winpc", "exec", "Write-Output 你好", 5000);
-  expect(winExec).toMatchObject({ stdout: "PSOUT", exitCode: 0 });
-  expect(decodedCommands).toHaveLength(1);
-  expect(stdinCommands).toEqual(["Write-Output 你好"]);
-  expect(rawWrappedCommands[0]!).not.toContain("Write-Output");
-  expect(rawWrappedCommands[0]!.length).toBeLessThan(8192);
-  expect(decodedCommands[0]).toContain("$LASTEXITCODE");
-  expect(rawWrappedCommands).toHaveLength(1);
-  expect(rawWrappedCommands[0]).toStartWith(
-    "pwsh -NoLogo -NonInteractive -EncodedCommand ",
-  );
-  expect(rawWrappedCommands[0]).not.toContain("-OutputEncoding UTF8");
-  // sshd 经默认 Shell -Command 执行时不透传嵌套 pwsh 退出码，后缀显式转发
-  expect(rawWrappedCommands[0]).toEndWith(";exit $LASTEXITCODE");
-  const inner = decodedCommands[0]!;
-  expect(inner).toContain("[scriptblock]::Create");
-  expect(inner).toContain("ConciseView");
-  // 错误与 Write-Host 经父层临时文件回放；命令不进管道吞 stdout
-  expect(inner).not.toContain("2>&1");
-  expect(inner).toContain("2>$ef");
-  expect(inner).toContain("6>$hf");
-  expect(inner).toContain("$env:ME");
-  expect(inner.indexOf("$ok=$?")).toBeLessThan(
-    inner.indexOf("$rc=$LASTEXITCODE"),
-  );
-  expect(inner.indexOf("$rc=$LASTEXITCODE")).toBeLessThan(
-    inner.indexOf("-not $ok"),
-  );
-  // 非零原生码优先；原生 0 不得盖过已置假的 $ok（后续 Write-Error 须归一 1）
-  expect(inner).toContain("$rc -ne 0");
-  expect(inner.indexOf("$rc -ne 0")).toBeLessThan(inner.indexOf("-not $ok"));
-  expect(inner.lastIndexOf("exit $rc")).toBeGreaterThan(
-    inner.indexOf("-not $ok"),
-  );
-  const outer = Buffer.from(
-    /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(rawWrappedCommands[0]!)![1]!,
-    "base64",
-  ).toString("utf16le");
-  expect(outer).toContain("Start-Process pwsh");
-  expect(outer).toContain("$env:ME=");
-  expect(outer).toContain("$ProgressPreference='SilentlyContinue'");
-  expect(outer).toContain("#< CLIXML");
-  expect(outer.indexOf("Start-Process")).toBeLessThan(
-    outer.indexOf("exit ([int]$p.ExitCode)"),
-  );
+  expect(winExec).toMatchObject({
+    stdout: "hello",
+    stderr: "warning",
+    exitCode: 3,
+  });
   store.remove("host", "winpc");
   const { invoke, mcp } = await import("../server/tools");
   const actor = "mcp";
