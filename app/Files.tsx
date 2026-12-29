@@ -1,8 +1,10 @@
 import React, { useRef, useEffect, useState } from "react";
 import { MergeView } from "@codemirror/merge";
+import { EditorView, basicSetup } from "codemirror";
+import { json } from "@codemirror/lang-json";
 import { Folder, File } from "lucide-react";
 import { ask, toast, leave, dirty } from "./ui";
-import { api } from "./api";
+import { api, b64decode, b64encode } from "./api";
 function Diff({ before, after }: { before: string; after: string }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -15,8 +17,6 @@ function Diff({ before, after }: { before: string; after: string }) {
   }, [before, after]);
   return <div className="editor" ref={ref} />;
 }
-import { EditorView, basicSetup } from "codemirror";
-import { json } from "@codemirror/lang-json";
 export function Files({ host }: { host: string }) {
   const [query, setQuery] = useState(""),
     [sort, Sort] = useState("名称"),
@@ -52,7 +52,11 @@ export function Files({ host }: { host: string }) {
         attrs: { mode: number; size: number; mtime: number };
       }[]
     >([]),
-    [file, setFile] = useState<{ path: string; version: string; data: string }>();
+    [file, setFile] = useState<{
+      path: string;
+      version: string;
+      data: string;
+    }>();
   const [progress, report] = useState<string>();
   const current = useRef<AbortController | null>(null);
   useEffect(() => () => current.current?.abort(), []);
@@ -132,7 +136,7 @@ export function Files({ host }: { host: string }) {
       base64: true,
     });
     if (!r.version) throw Error("文件超过编辑上限，请下载");
-    const bytes = Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0));
+    const bytes = b64decode(r.data);
     setFile({
       ...r,
       path: p,
@@ -309,9 +313,10 @@ export function Files({ host }: { host: string }) {
                             path: dest,
                             id,
                             offset,
-                            data: data.toBase64(),
+                            data: b64encode(data),
                             finish: offset + data.length === f.size,
                           },
+                          signal,
                         );
                         id = r.id;
                         offset = r.offset;
@@ -396,12 +401,16 @@ export function Files({ host }: { host: string }) {
                                     size: number;
                                     mtime: number;
                                     offset: number;
-                                  }>("read_chunk", {
-                                    host,
-                                    path: p,
-                                    offset,
-                                    limit: 1048576,
-                                  });
+                                  }>(
+                                    "read_chunk",
+                                    {
+                                      host,
+                                      path: p,
+                                      offset,
+                                      limit: 1048576,
+                                    },
+                                    signal,
+                                  );
                                   if (
                                     b.size !== r.attrs.size ||
                                     (mtime !== undefined &&
@@ -410,7 +419,7 @@ export function Files({ host }: { host: string }) {
                                   )
                                     throw Error("文件已变化，请刷新目录");
                                   mtime = b.mtime;
-                                  parts.push(Uint8Array.fromBase64(b.data));
+                                  parts.push(b64decode(b.data));
                                   offset = b.offset;
                                   advance(offset, b.size);
                                 } while (offset < r.attrs.size);

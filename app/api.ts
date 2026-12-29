@@ -37,12 +37,35 @@ export type Prefs = {
 export async function api<T = unknown>(
   key: string,
   p: unknown = {},
+  signal?: AbortSignal,
 ): Promise<T> {
   const res = await fetch("/" + key, {
     method: "POST",
     body: key === "login" ? String(p) : JSON.stringify(p),
+    signal,
   });
-  const value = await res.json();
-  if (!res.ok) throw Error(value.error || res.statusText);
-  return value;
+  const value: unknown = await res.json();
+  if (!res.ok)
+    throw Error(
+      typeof value === "object" &&
+        value !== null &&
+        "error" in value &&
+        typeof value.error === "string"
+        ? value.error
+        : res.statusText,
+    );
+  return value as T;
+}
+export function b64encode(bytes: Uint8Array) {
+  let s = "";
+  const chunk = 8192;
+  for (let i = 0; i < bytes.length; i += chunk)
+    s += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  return btoa(s);
+}
+export function b64decode(text: string) {
+  const bin = atob(text);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
 }

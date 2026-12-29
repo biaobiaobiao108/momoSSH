@@ -115,15 +115,18 @@ test("pinned SSH exec and terminal", async () => {
         .split("\n")
         .find((line) => line.startsWith("data:"))
         ?.slice(5) ?? body;
-    return JSON.parse(data).result as {
-      content: { type: string; text: string }[];
-      structuredContent: Record<string, unknown>;
-      isError?: boolean;
+    const parsed = JSON.parse(data) as {
+      result: {
+        content: { type: string; text: string }[];
+        structuredContent: Record<string, unknown>;
+        isError?: boolean;
+      };
     };
+    return parsed.result;
   }
   const deviceList = await call("list_hosts", {});
   expect(deviceList.structuredContent.hosts).toMatchObject([{ id: "local" }]);
-  expect(deviceList.content[0].text).not.toContain("local");
+  expect(deviceList.content[0]!.text).not.toContain("local");
   const result = await call("exec_command", { host: "local", command: "demo" });
   expect(result.structuredContent).toMatchObject({
     stdout: "hello",
@@ -136,7 +139,7 @@ test("pinned SSH exec and terminal", async () => {
     commands: ["one", "two"],
   });
   expect(batch.structuredContent.results).toHaveLength(2);
-  expect(batch.content[0].text).not.toContain("hello");
+  expect(batch.content[0]!.text).not.toContain("hello");
   expect((await call("get_host", { host: "missing" })).isError).toBe(true);
   const { reapIdle, waitFor } = await import("../server/ssh");
   const long = await start("", "local", "exec", "long", 1500);
@@ -185,6 +188,21 @@ test("pinned SSH exec and terminal", async () => {
     state: "failed",
     exitCode: 3,
   });
+  // 落盘任务不在本进程时 stop_job 明确拒绝，不谎报已停止
+  sessions.delete(job.id);
+  await expect(invoke("stop_job", { id: job.id })).rejects.toThrow("无法停止");
+  await expect(invoke("stop_job", { id: "0".repeat(64) })).rejects.toThrow(
+    "任务不存在",
+  );
+  // 跳板未授权时拒绝建连
+  store.put("host", { ...h, id: "other" });
+  store.put("host", { ...h, id: "via", jump: "other" });
+  await expect(
+    connect(
+      actor,
+      store.hosts().find((x) => x.id === "via")!,
+    ),
+  ).rejects.toThrow("跳板未授权");
   const client = await connect("", h);
   reapIdle(Date.now() + 400000);
   expect(await connect("", h)).toBe(client);
@@ -226,7 +244,7 @@ test("pinned SSH exec and terminal", async () => {
       writeFileSync(dir + "/text", "ab中🌍");
       const file = await call("read_file", { host: "local", path: "text" });
       expect(file.structuredContent.data).toBe("ab中🌍");
-      expect(file.content[0].text).not.toContain("ab中🌍");
+      expect(file.content[0]!.text).not.toContain("ab中🌍");
       expect(
         await invoke("read_file", { host: "local", path: "text", limit: 4 }),
       ).toMatchObject({ offset: 2, data: "ab" });
@@ -243,6 +261,11 @@ test("pinned SSH exec and terminal", async () => {
       await expect(
         write(f, "test", Buffer.from("bad"), v.version),
       ).rejects.toThrow("冲突");
+      // 无 version 只新建，已有文件拒绝覆盖
+      await expect(write(f, "test", Buffer.from("x"))).rejects.toThrow(
+        "文件已存在",
+      );
+      expect((await get(f, "test")).toString()).toBe("updated");
     } finally {
       f.end();
     }

@@ -17,17 +17,17 @@ function summary(key: string, r: Record<string, unknown>) {
       return (
         (typeof r.exitCode === "number"
           ? `命令退出码 ${r.exitCode}。`
-          : `命令状态 ${r.state}。`) + more
+          : `命令状态 ${String(r.state)}。`) + more
       );
     case "get_host":
       return "已读取设备信息。";
     case "test_connection":
-      return `SSH 连接可用，耗时 ${r.elapsedMs} 毫秒。`;
+      return `SSH 连接可用，耗时 ${String(r.elapsedMs)} 毫秒。`;
     case "start_job":
       return "已启动后台任务。";
     case "get_job":
     case "read_job_log":
-      return `任务状态 ${r.state}。` + more;
+      return `任务状态 ${String(r.state)}。` + more;
     case "stop_job":
       return "已处理停止请求。";
     case "open_session":
@@ -53,7 +53,7 @@ function summary(key: string, r: Record<string, unknown>) {
       return "已读取文件属性。";
     case "read_file":
     case "read_chunk":
-      return `已读至字节偏移 ${r.offset}，文件共 ${r.size} 字节。`;
+      return `已读至字节偏移 ${String(r.offset)}，文件共 ${String(r.size)} 字节。`;
     case "edit_file":
       if ("preview" in r) return "已生成编辑预览，文件未修改。";
       return "已保存并校验文件。";
@@ -64,7 +64,7 @@ function summary(key: string, r: Record<string, unknown>) {
     case "transfer_file":
       return "文件复制完成。";
     case "upload_chunk":
-      return r.cancelled ? "上传已取消。" : `已上传 ${r.offset} 字节。`;
+      return r.cancelled ? "上传已取消。" : `已上传 ${String(r.offset)} 字节。`;
     case "manage_file":
       return "文件操作完成。";
     default:

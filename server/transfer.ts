@@ -77,9 +77,27 @@ export async function chunk(
     };
     if (p.finish) {
       const verify = createHash("sha256");
-      for await (const b of f.createReadStream(tmp)) verify.update(b);
+      for await (const b of f.createReadStream(tmp)) verify.update(b as Buffer);
       if (verify.digest("hex") !== result.sha256) throw Error("文件校验失败");
-      await cb<void>((done) => f.rename(tmp, p.path, done));
+      let linked = false;
+      try {
+        await cb<void>((done) => f.ext_openssh_hardlink(tmp, p.path, done));
+        linked = true;
+      } catch {
+        // 目标已存在或服务器不支持硬链接扩展，下面按存在性决定
+      }
+      if (linked) await cb<void>((done) => f.unlink(tmp, done));
+      else {
+        let taken = false;
+        try {
+          await cb<Stats>((done) => f.lstat(p.path, done));
+          taken = true;
+        } catch {
+          // 目标不存在
+        }
+        if (taken) throw Error("文件已存在");
+        await cb<void>((done) => f.rename(tmp, p.path, done));
+      }
       pending.delete(id);
     }
     return result;

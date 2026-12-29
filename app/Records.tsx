@@ -81,7 +81,10 @@ export function Jobs({ host }: { host: string }) {
           setLog((old) => (old + r.stdout + r.stderr).slice(-524288));
         }
       } finally {
-        if (alive) t = setTimeout(poll, 3000);
+        if (alive)
+          t = setTimeout(() => {
+            void poll();
+          }, 3000);
       }
     }
     setLog("");
@@ -96,7 +99,11 @@ export function Jobs({ host }: { host: string }) {
   }, [log, follow]);
   return (
     <section>
-      <button className="primary" disabled={!host} onClick={() => setOpen(true)}>
+      <button
+        className="primary"
+        disabled={!host}
+        onClick={() => setOpen(true)}
+      >
         {host ? "新建任务" : "请先选择设备"}
       </button>
       <div className="jobs">

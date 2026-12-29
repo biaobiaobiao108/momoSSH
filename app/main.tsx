@@ -118,7 +118,8 @@ function App() {
       compact: false,
       reduce: false,
       list: false,
-      ...JSON.parse(localStorage.getItem("appearance") || "{}"),
+      ...((JSON.parse(localStorage.getItem("appearance") || "{}") ??
+        {}) as Partial<Prefs>),
     }));
   const indicator = useRef<HTMLDivElement>(null);
   const previews = useRef(new Map<string, string>());
@@ -174,7 +175,8 @@ function App() {
   useEffect(() => {
     function fail(e: PromiseRejectionEvent) {
       e.preventDefault();
-      toast(e.reason.message || String(e.reason), true);
+      const r: unknown = e.reason;
+      toast(r instanceof Error ? r.message : "操作失败", true);
     }
     function guard(e: BeforeUnloadEvent) {
       if (dirty.size || changed.current) e.preventDefault();
@@ -193,7 +195,8 @@ function App() {
     document.addEventListener("click", click);
     void reload()
       .catch((e) => {
-        if (e.message !== "请登录") setError(e.message);
+        const err = e instanceof Error ? e : new Error("加载失败");
+        if (err.message !== "请登录") setError(err.message);
       })
       .finally(() => setLoading(false));
     return () => {
@@ -268,7 +271,11 @@ function App() {
       </main>
     );
   const hosts = state.hosts,
-    groups = Object.groupBy(hosts, (h) => h.group || "未分组"),
+    groups = hosts.reduce<Record<string, Host[]>>((acc, h) => {
+      const k = h.group || "未分组";
+      (acc[k] ??= []).push(h);
+      return acc;
+    }, {}),
     target = hosts.find((h) => h.id === host);
   const filtered = hosts.filter((h) =>
     [h.id, h.address, h.group, h.os]
@@ -343,15 +350,11 @@ function App() {
       e.preventDefault();
       if (busy) return;
       const f = e.currentTarget;
-      if (
-        op === "host" &&
-        visited.includes(String(new FormData(f).get("id"))) &&
-        !(await leave())
-      )
-        return;
+      const idValue = new FormData(f).get("id");
+      const id = typeof idValue === "string" ? idValue : "";
+      if (op === "host" && visited.includes(id) && !(await leave())) return;
       if (op === "grant" && !new FormData(f).has("hosts"))
         throw Error("请选择设备");
-      const id = String(new FormData(f).get("id"));
       if (
         ((op === "key" && state?.keys.includes(id)) ||
           (op === "grant" && state?.tokens.some((t) => t.id === id)) ||
@@ -366,7 +369,12 @@ function App() {
           "授权以下全部设备？",
           undefined,
           ["授权"],
-          <p>{new FormData(f).getAll("hosts").join("、")}</p>,
+          <p>
+            {new FormData(f)
+              .getAll("hosts")
+              .map((v) => (typeof v === "string" ? v : ""))
+              .join("、")}
+          </p>,
         ))
       )
         return;

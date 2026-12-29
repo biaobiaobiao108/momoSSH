@@ -76,7 +76,14 @@ export function ask(
           onSubmit={(e) => {
             e.preventDefault();
             const f = new FormData(e.currentTarget);
-            end(value === undefined ? buttons[0] : String(f.get("value")));
+            const v = f.get("value");
+            end(
+              value === undefined
+                ? (buttons[0] ?? null)
+                : typeof v === "string"
+                  ? v
+                  : "",
+            );
           }}
         >
           {value !== undefined && (

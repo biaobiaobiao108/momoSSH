@@ -34,7 +34,7 @@ test("admin and MCP lifecycle", async () => {
     }
     expect((await post("state", {})).status).toBe(401);
     const login = await post("login", password);
-    cookie = login.headers.get("set-cookie")!.split(";")[0];
+    cookie = login.headers.get("set-cookie")!.split(";")[0] ?? "";
     expect((await post("state", {})).status).toBe(200);
     const secret = randomBytes(16).toString("hex");
     expect((await post("key", { id: "login", password: secret })).status).toBe(
@@ -85,7 +85,7 @@ test("admin and MCP lifecycle", async () => {
     expect(
       await call("exec_command", { host: "missing", command: "demo" }),
     ).toContain("未授权");
-    cookie = login.headers.get("set-cookie")!.split(";")[0];
+    cookie = login.headers.get("set-cookie")!.split(";")[0] ?? "";
     expect(
       (await post("host", { ...host, username: "different" })).status,
     ).toBe(200);

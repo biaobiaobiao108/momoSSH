@@ -49,7 +49,10 @@ export function Shell({
       resize();
       t.focus();
     };
-    ws.onmessage = (e) => t.write(e.data);
+    ws.onmessage = (e) => {
+      const d: unknown = e.data;
+      t.write(typeof d === "string" ? d : new Uint8Array(d as ArrayBuffer));
+    };
     const capture = () => {
       if (document.hidden || !ref.current?.offsetWidth) return;
       const b = t.buffer.active;

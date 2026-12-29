@@ -27,12 +27,14 @@ const str = z.string(),
   host = { host: name },
   id = { id: str },
   limit = z.number().int().min(2).max(32768).optional(),
+  // idleTimeout 已关闭，等待上限只受 MCP 客户端与反代超时约束
   waitMs = z.number().int().min(0).max(60000).optional(),
   cmd = {
     ...host,
     command: path,
     cwd: path.optional(),
     env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), str).optional(),
+    // exec_command 同步等待，超过反代 proxy_read_timeout 时走 start_job
     timeoutMs: z.number().int().min(100).max(86400000).optional(),
   },
   file = { ...host, path },
@@ -99,7 +101,7 @@ function register(server?: McpServer, actor = "") {
         );
         return result ?? { ok: true };
       } catch (e) {
-        audit(who, h, key, "error");
+        audit(who, label, key, "error");
         throw e;
       }
     };
@@ -303,7 +305,18 @@ function register(server?: McpServer, actor = "") {
       "请求停止" + kind,
       id,
       false,
-      (a, p) => cancel(find(a, p.id)),
+      (a, p) => {
+        if (job && !sessions.has(p.id)) {
+          const row = db
+            .query<{ id: string }, [string, string]>(
+              "select id from jobs where id=?1 and (actor=?2 or ?2='')",
+            )
+            .get(p.id, a);
+          if (!row) throw Error("任务不存在");
+          throw Error("任务不在本进程，无法停止；远端进程可能继续运行");
+        }
+        return cancel(find(a, p.id));
+      },
     );
     if (job)
       tool(
@@ -424,7 +437,7 @@ function register(server?: McpServer, actor = "") {
   );
   tool(
     "write_file",
-    "覆盖需 version",
+    "覆盖已有文件需 version，无 version 只新建",
     {
       ...file,
       data: str,

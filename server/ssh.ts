@@ -85,6 +85,8 @@ export function connect(
     if (h.jump) {
       const jump = hosts().find((x) => x.enabled && x.id === h.jump);
       if (!jump) throw Error("跳板不可用");
+      if (actor && !allowed(actor).some((x) => x.id === jump.id))
+        throw Error("跳板未授权");
       const c = await connect(actor, jump, undefined, [...seen, h.id]);
       sock = await channel<ClientChannel>(c, (done) =>
         c.forwardOut("127.0.0.1", 0, h.address, h.port, done),
@@ -249,7 +251,8 @@ export function waitFor(
     }
     function abort() {
       cleanup();
-      reject(signal?.reason);
+      const reason: unknown = signal?.reason;
+      reject(reason instanceof Error ? reason : new Error("已中止"));
     }
     function finish(reason: "finished" | "matched" | "timeout") {
       cleanup();
@@ -330,12 +333,14 @@ export async function start(
   ch.setEncoding("utf8");
   ch.stderr.setEncoding("utf8");
   ch.on("data", (v: string) => {
+    s.last = Date.now();
     s.screen?.write(v);
     s.total += v.length;
     s.out = tail(s.out, v, 524288);
     for (const notify of s.changed) notify();
   });
   ch.stderr.on("data", (v: string) => {
+    s.last = Date.now();
     s.errorTotal += v.length;
     s.err = tail(s.err, v, 65536);
     for (const notify of s.changed) notify();
@@ -491,16 +496,40 @@ export async function write(
     if (owner) {
       const st = await cb<import("ssh2").Stats>((done) => f.stat(tmp, done));
       if (st.uid !== owner.uid || st.gid !== owner.gid)
-        await cb<void>((done) => f.chown(tmp, owner!.uid, owner!.gid, done));
+        await cb<void>((done) => f.chown(tmp, owner.uid, owner.gid, done));
       await cb<void>((done) => f.chmod(tmp, mode, done));
     }
     if (hash(await get(f, tmp)) !== hash(data)) throw Error("校验失败");
     if (version) {
       if (hash(await get(f, path)) !== version) throw Error("文件版本冲突");
       await cb<void>((done) => f.ext_openssh_rename(tmp, path, done));
-    } else await cb<void>((done) => f.rename(tmp, path, done));
+    } else {
+      let linked = false;
+      try {
+        await cb<void>((done) => f.ext_openssh_hardlink(tmp, path, done));
+        linked = true;
+      } catch {
+        // 目标已存在或服务器不支持硬链接扩展，下面按存在性决定
+      }
+      if (linked) await cb<void>((done) => f.unlink(tmp, done));
+      else {
+        let taken = false;
+        try {
+          await cb<import("ssh2").Stats>((done) => f.lstat(path, done));
+          taken = true;
+        } catch {
+          // 目标不存在
+        }
+        if (taken) throw Error("文件已存在，请提供 version");
+        await cb<void>((done) => f.rename(tmp, path, done));
+      }
+    }
   } catch (e) {
-    await cb<void>((done) => f.unlink(tmp, done));
+    try {
+      await cb<void>((done) => f.unlink(tmp, done));
+    } catch {
+      // 临时文件可能已不存在
+    }
     throw e;
   }
   return { version: hash(data), backup };
