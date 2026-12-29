@@ -102,6 +102,7 @@ test("admin and MCP lifecycle", async () => {
     expect(list).toContain('"title":"执行命令"');
     expect(list).toContain("设备别名，先用 list_hosts 查询");
     expect(list).toContain('"additionalProperties":false');
+    expect(list).not.toContain("\\p{");
     expect(
       await (
         await rpc("tools/call", { name: "list_hosts", arguments: {} })
