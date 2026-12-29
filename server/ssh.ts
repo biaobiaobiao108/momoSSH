@@ -1,0 +1,507 @@
+import { Terminal } from "@xterm/headless";
+import {
+  Client,
+  type ClientChannel,
+  type SFTPWrapper,
+  type ConnectConfig,
+} from "ssh2";
+import { createHash } from "node:crypto";
+import { allowed, unlock, hosts, hash, token, db } from "./store";
+const pool = new Map<string, Promise<Client>>();
+const usage = new Map<Client, { key: string; active: number; last: number }>();
+async function channel<T extends ClientChannel | SFTPWrapper>(
+  client: Client,
+  open: (done: (e: Error | null | undefined, v: T) => void) => void,
+) {
+  const entry = usage.get(client);
+  if (!entry) throw Error("连接已关闭");
+  entry.active++;
+  const release = () => {
+    entry.active--;
+    entry.last = Date.now();
+  };
+  try {
+    const ch = await cb<T>(open);
+    ch.once("close", release);
+    return ch;
+  } catch (e) {
+    release();
+    throw e;
+  }
+}
+export function reapIdle(now = Date.now()) {
+  for (const [client, u] of usage)
+    if (!u.active && now - u.last >= 300000) {
+      usage.delete(client);
+      pool.delete(u.key);
+      client.end();
+    }
+}
+export function reset(actor = "") {
+  for (const [k, p] of pool)
+    if (k.startsWith(actor)) {
+      pool.delete(k);
+      void p.then(
+        (c) => {
+          usage.delete(c);
+          c.destroy();
+        },
+        () => {},
+      );
+    }
+  for (const s of sessions.values())
+    if (!actor || s.actor === actor) {
+      s.ch.destroy();
+      s.screen?.dispose();
+      sessions.delete(s.id);
+    }
+}
+type Host = ReturnType<typeof hosts>[number];
+export function cb<T>(
+  fn: (done: (e: Error | null | undefined, v: T) => void) => void,
+) {
+  return new Promise<T>((resolve, reject) =>
+    fn((e, v) => (e ? reject(e) : resolve(v))),
+  );
+}
+export function connect(
+  actor: string,
+  h: Host,
+  probe?: (fp: string) => void,
+  seen: string[] = [],
+): Promise<Client> {
+  if (seen.includes(h.id)) throw Error("跳板循环");
+  const k = actor + ":" + h.id;
+  const existing = pool.get(k);
+  if (existing && !probe)
+    return existing.then((c) => {
+      const u = usage.get(c);
+      if (u) u.last = Date.now();
+      return c;
+    });
+  const p = (async () => {
+    const auth = await unlock(h.credential);
+    let sock: ConnectConfig["sock"];
+    if (h.jump) {
+      const jump = hosts().find((x) => x.enabled && x.id === h.jump);
+      if (!jump) throw Error("跳板不可用");
+      const c = await connect(actor, jump, undefined, [...seen, h.id]);
+      sock = await channel<ClientChannel>(c, (done) =>
+        c.forwardOut("127.0.0.1", 0, h.address, h.port, done),
+      );
+    }
+    return new Promise<Client>((resolve, reject) => {
+      const c = new Client();
+      c.once("ready", () => resolve(c))
+        .on("error", reject)
+        .once("close", () => {
+          usage.delete(c);
+          if (pool.get(k) === p) pool.delete(k);
+          reject(Error("SSH closed"));
+        });
+      c.connect({
+        ...auth,
+        host: h.address,
+        port: h.port,
+        username: h.username,
+        sock,
+        keepaliveInterval: 15000,
+        readyTimeout: 12000,
+        hostVerifier: (key: Buffer) => {
+          const fp =
+            "SHA256:" +
+            createHash("sha256")
+              .update(key)
+              .digest("base64")
+              .replace(/=+$/, "");
+          if (probe) {
+            probe(fp);
+            return false;
+          }
+          return fp === h.fingerprint;
+        },
+      });
+    });
+  })();
+  if (!probe) {
+    pool.set(k, p);
+    void p.then(
+      (c) => {
+        if (pool.get(k) !== p) c.destroy();
+        else usage.set(c, { key: k, active: 0, last: Date.now() });
+      },
+      () => {
+        if (pool.get(k) === p) pool.delete(k);
+      },
+    );
+  }
+  return p;
+}
+export function target(actor: string, id: string) {
+  const h = allowed(actor).find((x) => x.enabled && x.id === id);
+  if (!h) throw Error("设备未授权或已停用");
+  return h;
+}
+type Session = {
+  changed: Set<() => void>;
+  errorTotal: number;
+  writer?: boolean;
+  screen?: Terminal;
+  id: string;
+  actor: string;
+  host: string;
+  kind: string;
+  ch: ClientChannel;
+  out: string;
+  err: string;
+  total: number;
+  code: number | null;
+  state: string;
+  last: number;
+  signal?: string;
+};
+export const sessions = new Map<string, Session>();
+export function view(s: Session) {
+  return {
+    id: s.id,
+    host: s.host,
+    state: s.state,
+    exitCode: s.code,
+    signal: s.signal,
+    kind: s.kind,
+    cursor: s.total,
+    stderrCursor: s.errorTotal,
+  };
+}
+export function resize(s: Session, cols: number, rows: number) {
+  if (cols < 1 || cols > 500 || rows < 1 || rows > 250)
+    throw Error("终端尺寸越界");
+  s.screen?.resize(cols, rows);
+  s.ch.setWindow(rows, cols, 0, 0);
+}
+export async function snapshot(s: Session) {
+  const t = s.screen;
+  if (!t) throw Error("终端不存在");
+  await new Promise<void>((resolve) => t.write("", resolve));
+  const b = t.buffer.active;
+  return {
+    ...view(s),
+    cursorX: b.cursorX,
+    cursorY: b.cursorY,
+    screen: Array.from(
+      { length: t.rows },
+      (_, i) => b.getLine(b.baseY + i)?.translateToString(true) ?? "",
+    ).join("\n"),
+  };
+}
+export function read(s: Session, cursor = 0) {
+  return {
+    ...view(s),
+    stdout: s.out.slice(Math.max(0, cursor - s.total + s.out.length)),
+    stderr: s.err,
+    truncated: cursor < s.total - s.out.length || s.err.length < s.errorTotal,
+  };
+}
+function tail(previous: string, delta: string, max: number) {
+  const text = (previous + delta).slice(-max);
+  return /[\uDC00-\uDFFF]/.test(text.charAt(0)) ? text.slice(1) : text;
+}
+type Position = { cursor?: number; stderrCursor?: number; limit?: number };
+function slice(text: string, total: number, from: number, limit: number) {
+  const base = total - text.length,
+    start = Math.max(base, Math.min(total, from));
+  let end = Math.min(start + limit, total);
+  if (end < total && /[\uD800-\uDBFF]/.test(text.charAt(end - base - 1))) end--;
+  return { text: text.slice(start - base, end - base), end, lost: from < base };
+}
+export function page(r: ReturnType<typeof read>, p: Position) {
+  const limit = p.limit ?? 4096;
+  const total = r.cursor ?? 0,
+    stderrTotal = r.stderrCursor ?? r.stderr?.length ?? 0;
+  const out = slice(r.stdout ?? "", total, p.cursor ?? 0, limit);
+  const err = slice(r.stderr ?? "", stderrTotal, p.stderrCursor ?? 0, limit);
+  return {
+    ...r,
+    stdout: out.text,
+    stderr: err.text,
+    cursor: out.end,
+    stderrCursor: err.end,
+    total,
+    stderrTotal,
+    hasMore: out.end < total || err.end < stderrTotal,
+    truncated: out.lost || err.lost,
+  };
+}
+export function waitFor(
+  s: Session,
+  ms: number,
+  signal?: AbortSignal,
+  match?: string,
+  cursor = 0,
+) {
+  signal?.throwIfAborted();
+  return new Promise<"finished" | "matched" | "timeout">((resolve, reject) => {
+    const timer = setTimeout(() => finish("timeout"), ms);
+    function cleanup() {
+      clearTimeout(timer);
+      s.changed.delete(check);
+      signal?.removeEventListener("abort", abort);
+    }
+    function abort() {
+      cleanup();
+      reject(signal?.reason);
+    }
+    function finish(reason: "finished" | "matched" | "timeout") {
+      cleanup();
+      resolve(reason);
+    }
+    let next = cursor;
+    function check() {
+      if (!match && s.kind === "session" && s.total > cursor)
+        return finish("matched");
+      if (
+        match &&
+        s.out.includes(match, Math.max(0, next - s.total + s.out.length))
+      )
+        return finish("matched");
+      if (match) next = Math.max(cursor, s.total - match.length + 1);
+
+      if (s.state !== "running") finish("finished");
+    }
+    s.changed.add(check);
+    signal?.addEventListener("abort", abort);
+    check();
+  });
+}
+export async function start(
+  actor: string,
+  host: string,
+  kind: string,
+  command: string,
+  timeout: number,
+  signal?: AbortSignal,
+  limit = 4096,
+) {
+  const device = target(actor, host);
+  if (
+    [...sessions.values()].filter(
+      (s) => s.actor === actor && s.state === "running",
+    ).length >= 32
+  )
+    throw Error("会话数量已达上限");
+  const c = await connect(actor, device);
+  const id = token();
+  const tracked = kind === "job" && !/windows|powershell/i.test(device.os);
+  if (tracked) {
+    const script = command.replaceAll("'", "'\\''");
+    command = `umask 077; d="$HOME/.momo-ssh/jobs/${id}"; mkdir -p "$d" || exit 125; (sh -c '${script}'); rc=$?; printf '%s' "$rc" > "$d/status"; exit "$rc"`;
+  }
+  target(actor, host);
+  signal?.throwIfAborted();
+  const ch = await channel<ClientChannel>(c, (done) =>
+    kind === "session"
+      ? c.shell({ term: "xterm-256color", cols: 100, rows: 30 }, done)
+      : c.exec(command, done),
+  );
+  const s: Session = {
+    id,
+    actor,
+    host,
+    kind,
+    ch,
+    out: "",
+    err: "",
+    changed: new Set(),
+    errorTotal: 0,
+    total: 0,
+    code: null,
+    state: "running",
+    last: Date.now(),
+  };
+  if (kind === "session") {
+    s.screen = new Terminal({
+      cols: 100,
+      rows: 30,
+      allowProposedApi: true,
+      scrollback: 0,
+    });
+  }
+  sessions.set(s.id, s);
+  ch.setEncoding("utf8");
+  ch.stderr.setEncoding("utf8");
+  ch.on("data", (v: string) => {
+    s.screen?.write(v);
+    s.total += v.length;
+    s.out = tail(s.out, v, 524288);
+    for (const notify of s.changed) notify();
+  });
+  ch.stderr.on("data", (v: string) => {
+    s.errorTotal += v.length;
+    s.err = tail(s.err, v, 65536);
+    for (const notify of s.changed) notify();
+  });
+  const stop = () => cancel(s);
+  const timer = timeout
+    ? setTimeout(() => cancel(s, "timed_out"), timeout)
+    : undefined;
+  const finished = new Promise<void>((resolve) => {
+    ch.on("exit", (code: number | null, sig?: string) => {
+      s.code = code;
+      s.signal = sig;
+    });
+    ch.on("error", () => {
+      s.state = "unknown";
+    });
+    ch.once("close", (code?: number) => {
+      if (typeof code === "number") s.code = code;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      if (s.state === "running")
+        s.state =
+          s.code === null ? "unknown" : s.code === 0 ? "succeeded" : "failed";
+      s.last = Date.now();
+      if (kind === "job")
+        db.run("insert or replace into jobs values(?,?,?,?)", [
+          s.id,
+          actor,
+          s.last,
+          JSON.stringify({ ...read(s), tracked }),
+        ]);
+      for (const notify of s.changed) notify();
+      resolve();
+    });
+  });
+  if (kind === "job")
+    db.run("insert into jobs values(?,?,?,?)", [
+      s.id,
+      actor,
+      s.last,
+      JSON.stringify({ ...view(s), tracked, state: "unknown" }),
+    ]);
+  if (kind === "exec") {
+    signal?.addEventListener("abort", stop);
+    if (signal?.aborted) stop();
+    await finished;
+    const result = page(read(s), { limit });
+    if (!result.hasMore || !sessions.has(id)) sessions.delete(id);
+    else {
+      const cached = [...sessions.values()].filter(
+        (x) => x.kind === "exec" && x.state !== "running" && x.actor === actor,
+      );
+      for (const old of cached.slice(0, -64)) sessions.delete(old.id);
+    }
+    return result;
+  }
+  return view(s);
+}
+db.run(
+  "create table if not exists jobs(id text primary key,actor text,t integer,v text)",
+);
+export async function recover(actor: string, id: string) {
+  const row = db
+    .query<{ v: string }, [string, string]>(
+      "select v from jobs where id=?1 and (actor=?2 or ?2='')",
+    )
+    .get(id, actor);
+  if (!row) throw Error("任务不存在");
+  const job = JSON.parse(row.v) as ReturnType<typeof read> & {
+    tracked: boolean;
+  };
+  target(actor, job.host);
+  if (job.tracked && job.state === "unknown" && /^[a-f0-9]{64}$/.test(id)) {
+    const result = await start(
+      actor,
+      job.host,
+      "exec",
+      `cat "$HOME/.momo-ssh/jobs/${id}/status"`,
+      5000,
+    );
+    if (
+      "stdout" in result &&
+      typeof result.stdout === "string" &&
+      result.exitCode === 0 &&
+      /^\d+$/.test(result.stdout)
+    ) {
+      job.exitCode = Number(result.stdout);
+      job.state = job.exitCode === 0 ? "succeeded" : "failed";
+      db.run("update jobs set v=? where id=?", [JSON.stringify(job), id]);
+    }
+  }
+  return job;
+}
+export function cancel(s: Session, state = "cancelled") {
+  if (s.state === "running") {
+    s.state = state;
+    s.ch.signal("TERM");
+    s.ch.close();
+  }
+}
+setInterval(() => {
+  reapIdle();
+  for (const s of sessions.values())
+    if (
+      (s.kind === "exec" &&
+        s.state !== "running" &&
+        Date.now() - s.last > 600000) ||
+      (s.kind === "session" && Date.now() - s.last > 3600000) ||
+      (s.state !== "running" && Date.now() - s.last > 86400000)
+    ) {
+      cancel(s);
+      s.screen?.dispose();
+      sessions.delete(s.id);
+    }
+  db.run("delete from jobs where t<?", [Date.now() - 30 * 86400000]);
+  db.run("delete from audit where t<?", [Date.now() - 90 * 86400000]);
+}, 60000).unref();
+export async function files(actor: string, id: string) {
+  const c = await connect(actor, target(actor, id));
+  target(actor, id);
+  return channel<SFTPWrapper>(c, (done) => c.sftp(done));
+}
+export async function get(f: SFTPWrapper, path: string) {
+  const st = await cb<import("ssh2").Stats>((done) => f.stat(path, done));
+  if (!st.isFile() || st.size > 8388608)
+    throw Error("仅支持 8 MiB 以内普通文件，请使用流式传输");
+  return cb<Buffer>((done) => f.readFile(path, done));
+}
+export async function write(
+  f: SFTPWrapper,
+  path: string,
+  data: Buffer,
+  version?: string,
+) {
+  let backup: string | undefined,
+    mode = 0o600,
+    owner: import("ssh2").Stats | undefined;
+  const tmp = path + ".momo-" + token();
+  if (version) {
+    const attrs = await cb<import("ssh2").Stats>((done) => f.lstat(path, done));
+    if (!attrs.isFile()) throw Error("仅允许替换普通文件");
+    const before = await get(f, path);
+    if (hash(before) !== version) throw Error("文件版本冲突");
+    owner = attrs;
+    mode = attrs.mode & 0o777;
+    backup = tmp + ".bak";
+    await cb<void>((done) =>
+      f.writeFile(backup!, before, { flag: "wx", mode: 0o600 }, done),
+    );
+  }
+  await cb<void>((done) => f.writeFile(tmp, data, { flag: "wx", mode }, done));
+  try {
+    if (owner) {
+      const st = await cb<import("ssh2").Stats>((done) => f.stat(tmp, done));
+      if (st.uid !== owner.uid || st.gid !== owner.gid)
+        await cb<void>((done) => f.chown(tmp, owner!.uid, owner!.gid, done));
+      await cb<void>((done) => f.chmod(tmp, mode, done));
+    }
+    if (hash(await get(f, tmp)) !== hash(data)) throw Error("校验失败");
+    if (version) {
+      if (hash(await get(f, path)) !== version) throw Error("文件版本冲突");
+      await cb<void>((done) => f.ext_openssh_rename(tmp, path, done));
+    } else await cb<void>((done) => f.rename(tmp, path, done));
+  } catch (e) {
+    await cb<void>((done) => f.unlink(tmp, done));
+    throw e;
+  }
+  return { version: hash(data), backup };
+}

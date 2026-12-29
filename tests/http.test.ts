@@ -1,0 +1,100 @@
+import { test, expect } from "bun:test";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+test("admin and MCP lifecycle", async () => {
+  const dir = mkdtempSync("/tmp/momo-http-");
+  writeFileSync(dir + "/key", randomBytes(32).toString("hex"));
+  const origin = "http://127.0.0.1:36794",
+    password = randomBytes(16).toString("hex");
+  const child = Bun.spawn(["bun", "server/index.ts"], {
+    env: {
+      ...process.env,
+      PORT: "36794",
+      PUBLIC_URL: origin,
+      DATA_DIR: dir,
+      KEY_FILE: dir + "/key",
+      ADMIN_PASSWORD: password,
+    },
+    stdout: "pipe",
+  });
+  try {
+    await child.stdout.getReader().read();
+    let cookie = "";
+    function post(path: string, obj: unknown) {
+      return fetch(origin + "/" + path, {
+        method: "POST",
+        headers: {
+          origin,
+          cookie,
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+        },
+        body: typeof obj === "string" ? obj : JSON.stringify(obj),
+      });
+    }
+    expect((await post("state", {})).status).toBe(401);
+    const login = await post("login", password);
+    cookie = login.headers.get("set-cookie")!.split(";")[0];
+    expect((await post("state", {})).status).toBe(200);
+    const secret = randomBytes(16).toString("hex");
+    expect((await post("key", { id: "login", password: secret })).status).toBe(
+      200,
+    );
+    const host = {
+      id: "test",
+      address: "127.0.0.1",
+      username: "demo",
+      port: 2222,
+      credential: "login",
+      fingerprint: "SHA256:" + "a".repeat(43),
+    };
+    expect((await post("host", host)).status).toBe(200);
+    expect(await (await post("state", {})).text()).not.toContain(secret);
+    const { url } = (await (
+      await post("grant", { id: "dot", hosts: ["test"] })
+    ).json()) as { url: string };
+    cookie = "";
+    const rpc = (method: string, params: unknown = {}) =>
+      post(url.slice(origin.length + 1), {
+        jsonrpc: "2.0",
+        id: 1,
+        method,
+        params,
+      });
+    const init = await (
+      await rpc("initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1" },
+      })
+    ).text();
+    expect(init).toContain(origin + "/icon-192.png");
+    expect(init).not.toContain(url);
+    const list = await (await rpc("tools/list")).text();
+    expect(list).toContain("exec_command");
+    expect(
+      await (
+        await rpc("tools/call", { name: "list_hosts", arguments: {} })
+      ).text(),
+    ).toContain("test");
+    const call = async (name: string, args: unknown) =>
+      await (await rpc("tools/call", { name, arguments: args })).text();
+    const info = await call("get_host", { host: "test" });
+    expect(info.split("127.0.0.1")).toHaveLength(2);
+    expect(list).toContain("read_output");
+    expect(
+      await call("exec_command", { host: "missing", command: "demo" }),
+    ).toContain("未授权");
+    cookie = login.headers.get("set-cookie")!.split(";")[0];
+    expect(
+      (await post("host", { ...host, username: "different" })).status,
+    ).toBe(200);
+    expect(await call("get_host", { host: "test" })).toContain("未授权");
+    await post("remove", { kind: "grant", id: "dot" });
+    expect((await rpc("tools/list")).status).toBe(401);
+  } finally {
+    child.kill();
+    await child.exited;
+    rmSync(dir, { recursive: true });
+  }
+});

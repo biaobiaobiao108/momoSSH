@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>MoMo SSH</title>
+  <defs>
+    <linearGradient id="mint" x2=".62" y2="1">
+      <stop stop-color="#83ffda"/>
+      <stop offset=".52" stop-color="#28dfb8"/>
+      <stop offset="1" stop-color="#00ae9c"/>
+    </linearGradient>
+    <linearGradient id="ink" x2=".2" y2="1">
+      <stop stop-color="#143c46"/>
+      <stop offset="1" stop-color="#081b2a"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#mint)"/>
+  <path fill="url(#ink)" d="M9 36 11 13Q11.5 9 15 11L26 18Q32 17 38 18L49 11Q52.5 9 53 13L55 36C56 48 47 54 32 54S8 48 9 36Z"/>
+  <path d="m21 29 8 7-8 7" fill="none" stroke="#f1fffb" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M36 43h8" stroke="#55f5ce" stroke-width="5" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,21 @@
+services:
+  momo:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3030:3000"
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:?required}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?required}
+    volumes:
+      - data:/data
+    secrets:
+      - master
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+secrets:
+  master:
+    file: ./.vault/secret.key
+volumes:
+  data:
