@@ -9,6 +9,7 @@ process.env.KEY_FILE = dir + "/key";
 writeFileSync(process.env.KEY_FILE, randomBytes(32).toString("hex"));
 const store = await import("../server/store");
 const { connect, start, reset, sessions, read } = await import("../server/ssh");
+let sftpCount = 0;
 const ssh = new Server(
   { hostKeys: [utils.generateKeyPairSync("rsa", { bits: 2048 }).private] },
   (c) => {
@@ -22,6 +23,7 @@ const ssh = new Server(
         c.on("session", (accept) => {
           accept()
             .on("subsystem", (accept) => {
+              sftpCount++;
               const ch = accept();
               const child = spawn(process.env.SFTP_SERVER!, [], { cwd: dir });
               ch.pipe(child.stdin);
@@ -144,11 +146,17 @@ test("pinned SSH exec and terminal", async () => {
   expect(batch.content[0]!.text).not.toContain("hello");
   expect((await call("get_host", { host: "missing" })).isError).toBe(true);
   const { reapIdle, waitFor } = await import("../server/ssh");
-  const long = await start("", "local", "exec", "long", 1500);
+  // 显式小 limit 验证分页语义；默认 limit 已放宽到 16384
+  const long = await start("", "local", "exec", "long", 1500, undefined, 4096);
   expect(long).toMatchObject({ hasMore: true, cursor: 4095, stderrCursor: 7 });
   expect(
     await invoke("read_output", { id: long.id, cursor: 4095, stderrCursor: 7 }),
   ).toMatchObject({ stdout: "🌍end", stderr: "", hasMore: false });
+  // 默认 limit 下同一输出一次读完
+  const longFull = await start("", "local", "exec", "long", 1500);
+  expect(longFull).toMatchObject({ hasMore: false });
+  if (!("stdout" in longFull)) throw Error("exec 应返回 stdout");
+  expect(longFull.stdout).toContain("end");
   // 超过保留窗口：游标从 0 读应 truncated，且分页读尾部与总量一致
   const overflow = await start("", "local", "exec", "overflow", 5000);
   expect(overflow).toMatchObject({ truncated: true, hasMore: true });
@@ -288,6 +296,11 @@ test("pinned SSH exec and terminal", async () => {
         "文件已存在",
       );
       expect((await get(f, "test")).toString()).toBe("updated");
+      // SFTP 子系统复用：经 invoke 的多次文件操作不再新建子系统
+      const before = sftpCount;
+      await invoke("stat_file", { host: "local", path: "test" });
+      await invoke("stat_file", { host: "local", path: "test" });
+      expect(sftpCount).toBe(before);
     } finally {
       f.end();
     }

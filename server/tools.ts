@@ -30,6 +30,7 @@ import {
   view,
   cancel,
   files,
+  releaseFiles,
   get,
   write,
 } from "./ssh";
@@ -47,7 +48,7 @@ const str = z.string(),
     .min(2)
     .max(32768)
     .optional()
-    .describe("每个输出流最多返回的 UTF-16 代码单元数，默认 4096"),
+    .describe("每个输出流最多返回的 UTF-16 代码单元数，默认 16384"),
   // idleTimeout 已关闭，等待上限只受 MCP 客户端与反代超时约束
   waitMs = z
     .number()
@@ -316,7 +317,7 @@ function register(server?: McpServer, actor = "") {
       const count = ids.length * commands.length;
       if (count > 64) throw Error("最多 64 条执行记录");
       ids.forEach((h) => target(a, h));
-      const cap = p.limit ?? Math.min(4096, Math.floor(16384 / count));
+      const cap = p.limit ?? Math.min(16384, Math.floor(65536 / count));
       async function execute(h: string) {
         const rows = [];
         for (const [index, line] of commands.entries()) {
@@ -544,7 +545,7 @@ function register(server?: McpServer, actor = "") {
     try {
       return await run(f);
     } finally {
-      f.end();
+      releaseFiles(a, h);
     }
   }
   tool(

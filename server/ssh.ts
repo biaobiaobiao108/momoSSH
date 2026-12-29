@@ -49,6 +49,16 @@ export function reset(actor = "") {
         () => {},
       );
     }
+  for (const [k, e] of sftpPool)
+    if (k.startsWith(actor)) {
+      sftpPool.delete(k);
+      e.closed = true;
+      try {
+        e.wrapper.end();
+      } catch {
+        // 已关闭
+      }
+    }
   for (const s of sessions.values())
     if (!actor || s.actor === actor) {
       s.ch.destroy();
@@ -255,7 +265,7 @@ function slice(text: string, total: number, from: number, limit: number) {
   return { text: text.slice(start - base, end - base), end, lost: from < base };
 }
 export function page(r: ReturnType<typeof read>, p: Position) {
-  const limit = p.limit ?? 4096;
+  const limit = p.limit ?? 16384;
   const total = r.cursor ?? 0,
     stderrTotal = r.stderrCursor ?? r.stderr?.length ?? 0;
   const out = slice(r.stdout ?? "", total, p.cursor ?? 0, limit);
@@ -336,7 +346,7 @@ export async function start(
   command: string,
   timeout: number,
   signal?: AbortSignal,
-  limit = 4096,
+  limit = 16384,
 ) {
   const device = target(actor, host);
   if (
@@ -502,6 +512,7 @@ export function cancel(s: Session, state = "cancelled") {
 }
 setInterval(() => {
   reapIdle();
+  reapSftp();
   for (const s of sessions.values())
     if (
       (s.kind === "exec" &&
@@ -518,9 +529,81 @@ setInterval(() => {
   auditPrune.run(Date.now() - 90 * 86400000);
 }, 60000).unref();
 export async function files(actor: string, id: string) {
-  const c = await connect(actor, target(actor, id));
-  target(actor, id);
-  return channel<SFTPWrapper>(c, (done) => c.sftp(done));
+  const host = target(actor, id);
+  const key = actor + ":" + id;
+  const pooled = sftpPool.get(key);
+  if (pooled && !pooled.closed) {
+    pooled.refs++;
+    pooled.last = Date.now();
+    return pooled.wrapper;
+  }
+  if (pooled) sftpPool.delete(key);
+  const pendingHit = sftpPending.get(key);
+  if (pendingHit) {
+    return pendingHit.promise.then((w) => {
+      if (sftpPool.get(key) === pendingHit.entry) pendingHit.entry.refs++;
+      return w;
+    });
+  }
+  const entry: SftpEntry = {
+    wrapper: undefined as unknown as SFTPWrapper,
+    refs: 1,
+    last: Date.now(),
+    closed: false,
+  };
+  const promise = (async () => {
+    const c = await connect(actor, host);
+    target(actor, id);
+    const wrapper = await channel<SFTPWrapper>(c, (done) => c.sftp(done));
+    entry.wrapper = wrapper;
+    sftpPool.set(key, entry);
+    const drop = () => {
+      entry.closed = true;
+      if (sftpPool.get(key) === entry) sftpPool.delete(key);
+    };
+    wrapper.once("close", drop);
+    wrapper.once("error", drop);
+    return wrapper;
+  })();
+  const pending = { promise, entry };
+  sftpPending.set(key, pending);
+  try {
+    return await promise;
+  } finally {
+    if (sftpPending.get(key) === pending) sftpPending.delete(key);
+  }
+}
+// SFTP 子系统每新建一次，远端要 spawn 一个 sftp-server 进程并走完整初始化；
+// steelway 上实测占 stat 总耗时 80%（776ms 中 620ms）、flymoo 上 pooled stat 1ms。
+// 连接池复用 wrapper，引用计数归零后保留到空闲回收（与 SSH 连接同为 5 分钟）。
+type SftpEntry = {
+  wrapper: SFTPWrapper;
+  refs: number;
+  last: number;
+  closed: boolean;
+};
+const sftpPool = new Map<string, SftpEntry>();
+const sftpPending = new Map<
+  string,
+  { promise: Promise<SFTPWrapper>; entry: SftpEntry }
+>();
+export function releaseFiles(actor: string, id: string) {
+  const entry = sftpPool.get(actor + ":" + id);
+  if (!entry) return;
+  entry.refs = Math.max(0, entry.refs - 1);
+  entry.last = Date.now();
+}
+export function reapSftp(now = Date.now()) {
+  for (const [k, e] of sftpPool)
+    if (!e.refs && now - e.last >= 300000) {
+      sftpPool.delete(k);
+      e.closed = true;
+      try {
+        e.wrapper.end();
+      } catch {
+        // 已关闭
+      }
+    }
 }
 export async function get(f: SFTPWrapper, path: string) {
   const st = await cb<import("ssh2").Stats>((done) => f.stat(path, done));
