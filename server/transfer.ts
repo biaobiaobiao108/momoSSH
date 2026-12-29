@@ -17,7 +17,68 @@ const pending = new Map<
     last: number;
   }
 >();
+// 上传完成记录：发布成功后保留一小段时间，使响应丢失时重复 finish/cancel
+// 能返回原结果而不是把已落盘误报为失败。重启后记录丢失（内存态），不承诺跨重启。
+const completed = new Map<
+  string,
+  {
+    actor: string;
+    host: string;
+    path: string;
+    offset: number;
+    sha256: string;
+    t: number;
+  }
+>();
+export const UPLOAD_MAX_FILE = 8 * 1024 * 1024 * 1024;
+export const UPLOAD_MAX_PENDING_BYTES = 16 * 1024 * 1024 * 1024;
+export const UPLOAD_MAX_PER_ACTOR = 32;
+const UPLOAD_TTL_MS = 900000;
+function pendingBytes() {
+  let n = 0;
+  for (const v of pending.values()) n += v.offset;
+  return n;
+}
+function actorPending(actor: string) {
+  let n = 0;
+  for (const v of pending.values()) if (v.actor === actor) n++;
+  return n;
+}
+// 新上传所在目录的过期孤儿临时文件回收：仅删「 basename 以 .momo-<64 hex> 结尾、
+// 不在 pending/completed 中、mtime 早于 TTL」的文件，重启遗留的同目录文件由此覆盖。
+async function sweepOrphanDir(f: SFTPWrapper, path: string, now: number) {
+  const slash = path.lastIndexOf("/");
+  const dir = slash > 0 ? path.slice(0, slash) : slash === 0 ? "/" : ".";
+  let names: string[];
+  try {
+    names = (
+      await cb<{ filename: string }[]>((done) => f.readdir(dir, done))
+    ).map((e) => e.filename);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const m = /\.momo-([a-f0-9]{64})$/.exec(name);
+    if (!m || pending.has(m[1]!) || completed.has(m[1]!)) continue;
+    const full =
+      dir === "." ? name : dir === "/" ? "/" + name : dir + "/" + name;
+    try {
+      const st = await cb<Stats>((done) => f.stat(full, done));
+      if (st.isFile() && now - st.mtime * 1000 >= UPLOAD_TTL_MS)
+        await cb<void>((done) => f.unlink(full, done));
+    } catch {
+      // 刚被并发删除或无权：跳过，下轮再试
+    }
+  }
+}
 export async function reapUploads(now = Date.now()) {
+  for (const [id, v] of completed)
+    if (now - v.t >= UPLOAD_TTL_MS) completed.delete(id);
+  while (completed.size > 256) {
+    const first = completed.keys().next().value;
+    if (first === undefined) break;
+    completed.delete(first);
+  }
   for (const [id, v] of pending) {
     if (v.busy || now - v.last < 900000) continue;
     pending.delete(id);
@@ -44,9 +105,27 @@ export async function chunk(
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
+  // 已完成记录优先：响应丢失后以同一 id 的 finish/cancel 重试返回原结果
+  if (p.id) {
+    const done = completed.get(p.id);
+    if (
+      done &&
+      done.actor === actor &&
+      done.host === p.host &&
+      done.path === p.path
+    )
+      return {
+        id: p.id,
+        offset: done.offset,
+        sha256: done.sha256,
+        alreadyCompleted: true,
+      };
+  }
   if (!p.id && (p.offset !== 0 || p.cancel))
     throw Error("上传 ID 或偏移量无效");
   if (!p.id && pending.size >= 256) throw Error("上传会话数量已达上限");
+  if (!p.id && actorPending(actor) >= UPLOAD_MAX_PER_ACTOR)
+    throw Error("单个操作者上传会话已达上限");
   const id = p.id ?? token();
   if (!p.id)
     pending.set(id, {
@@ -80,6 +159,10 @@ export async function chunk(
       return { id, cancelled: true };
     }
     const bytes = Buffer.from(p.data, "base64");
+    if (v.offset + bytes.length > UPLOAD_MAX_FILE)
+      throw Error("上传文件超过大小上限");
+    if (pendingBytes() + bytes.length > UPLOAD_MAX_PENDING_BYTES)
+      throw Error("未完成上传总量已达上限");
     if (p.id) {
       const st = await cb<Stats>((done) => f.lstat(tmp, done));
       if (!st.isFile() || st.size !== v.offset) throw Error("临时文件已更改");
@@ -96,6 +179,7 @@ export async function chunk(
       offset: v.offset,
       sha256: v.digest.copy().digest("hex"),
     };
+    if (!p.id) await sweepOrphanDir(f, p.path, Date.now());
     if (p.finish) {
       const verify = createHash("sha256");
       for await (const b of f.createReadStream(tmp)) {
@@ -106,6 +190,15 @@ export async function chunk(
       if (verify.digest("hex") !== result.sha256) throw Error("文件校验失败");
       await publish(f, tmp, p.path);
       pending.delete(id);
+      completed.set(id, {
+        actor,
+        host: p.host,
+        path: p.path,
+        offset: result.offset,
+        sha256: result.sha256,
+        t: Date.now(),
+      });
+      return { ...result, alreadyCompleted: false };
     }
     return result;
   } catch (e) {

@@ -782,6 +782,19 @@ test("pinned SSH exec and terminal", async () => {
       });
       await reapUploads(Infinity);
       expect(readdirSync(dir).some((n) => n.startsWith("stale"))).toBe(false);
+      // 重启遗留孤儿：同目录 .momo-<id> 且 mtime 过期者，在新上传首块时回收
+      const orphan = "orphan.momo-" + "e".repeat(64);
+      writeFileSync(dir + "/" + orphan, "junk");
+      const { utimesSync } = await import("node:fs");
+      const past = new Date(Date.now() - 20 * 60000);
+      utimesSync(dir + "/" + orphan, past, past);
+      await invoke("upload_chunk", {
+        host,
+        path: "after-orphan",
+        offset: 0,
+        data: "YQ==",
+      });
+      expect(readdirSync(dir)).not.toContain(orphan);
       await expect(
         invoke("edit_file", {
           host,
@@ -857,6 +870,55 @@ test("pinned SSH exec and terminal", async () => {
       expect((await range(f, "large", 1, 4)).data).toBe(
         Buffer.from("bcab").toString("base64"),
       );
+      // 完成幂等：重复 finish 与其后的 cancel 均返回原结果，不误报失败
+      const again = await chunk(f, "", {
+        ...p,
+        offset: 6,
+        id: first.id,
+        finish: true,
+      });
+      expect(again).toMatchObject({
+        id: first.id,
+        offset: 6,
+        alreadyCompleted: true,
+      });
+      const cancelDone = await chunk(f, "", {
+        ...p,
+        offset: 6,
+        id: first.id,
+        cancel: true,
+      });
+      expect(cancelDone).toMatchObject({ alreadyCompleted: true });
+      // 单 actor 并发上限：建满后新上传拒绝，清理后恢复
+      const many: string[] = [];
+      for (let i = 0; i < 32; i++)
+        many.push(
+          (
+            await chunk(f, "quota-actor", {
+              path: "q" + i,
+              host: "local",
+              offset: 0,
+              data: "YQ==",
+            })
+          ).id,
+        );
+      await expect(
+        chunk(f, "quota-actor", {
+          path: "q33",
+          host: "local",
+          offset: 0,
+          data: "YQ==",
+        }),
+      ).rejects.toThrow("单个操作者上传会话已达上限");
+      for (const [i, id] of many.entries())
+        await chunk(f, "quota-actor", {
+          path: "q" + i,
+          host: "local",
+          offset: 1,
+          id,
+          data: "",
+          cancel: true,
+        });
       expect(
         await invoke("read_file", {
           host: "local",
@@ -900,6 +962,38 @@ test("pinned SSH exec and terminal", async () => {
       expect(
         await invoke("read_file", { host: "local", path: "text" }),
       ).toMatchObject({ version: store.hash("ab中🌍") });
+      // offset 落在多字节字符中间：回探至边界并以真实下一 offset 续读
+      expect(
+        await invoke("read_file", { host: "local", path: "text", offset: 3 }),
+      ).toMatchObject({ offset: 9, data: "中🌍" });
+      expect(
+        await invoke("read_file", { host: "local", path: "text", offset: 6 }),
+      ).toMatchObject({ offset: 9, data: "🌍" });
+      // 分页拼接与整文件一致（limit 4 逐页推进，4 字节字符不丢字）
+      let joined = "",
+        cursor = 0;
+      for (;;) {
+        const page1 = (await invoke("read_file", {
+          host: "local",
+          path: "text",
+          offset: cursor,
+          limit: 4,
+        })) as { data: string; offset: number; size: number };
+        joined += page1.data;
+        cursor = page1.offset;
+        if (cursor >= page1.size) break;
+      }
+      expect(joined).toBe("ab中🌍");
+      // limit 不足一个完整字符时明确报错（offset 已在边界上）
+      await expect(
+        invoke("read_file", {
+          host: "local",
+          path: "text",
+          offset: 5,
+          limit: 2,
+        }),
+      ).rejects.toThrow("请增大 limit 或使用 base64");
+      expect(joined).toBe("ab中🌍");
       // stat_file 经 MCP 返回普通对象而非 ssh2 Stats 实例
       const stat = await call("stat_file", { host: "local", path: "text" });
       expect(stat.isError).toBeUndefined();
@@ -986,6 +1080,32 @@ test("pinned SSH exec and terminal", async () => {
         .prepare("select count(*) as n from jobs")
         .get() as { n: number };
       expect(after.n).toBeLessThanOrEqual(200);
+      // 历史 unknown 任务（无 reason 落盘）：recover 补 server_restarted 且不伪造退出码
+      const { recover } = await import("../server/ssh");
+      const histId = "f".repeat(64);
+      ins.run(
+        histId,
+        "",
+        Date.now(),
+        JSON.stringify({
+          id: histId,
+          host: "local",
+          state: "unknown",
+          exitCode: null,
+          kind: "job",
+          cursor: 0,
+          stderrCursor: 0,
+          stdout: "",
+          stderr: "",
+          tracked: false,
+        }),
+      );
+      const hist = await recover("", histId);
+      expect(hist).toMatchObject({
+        state: "unknown",
+        exitCode: null,
+        reason: "server_restarted",
+      });
     } finally {
       f.end();
     }

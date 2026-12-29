@@ -18,6 +18,7 @@ export function Shell({
 }) {
   const term = useRef<Terminal | null>(null);
   const [status, set] = useState("连接中");
+  const [size, setSize] = useState("");
   const closed = useRef(lost);
   closed.current = lost;
   const send = useRef<(s: string) => void>(() => {});
@@ -45,16 +46,21 @@ export function Shell({
     function resize() {
       if (ref.current?.clientWidth && ws.readyState === 1) {
         fit.fit();
-        set(t.cols + " × " + t.rows);
+        setSize(t.cols + " × " + t.rows);
         ws.send(t.cols + "," + t.rows);
       }
     }
     ws.onopen = () => {
+      set("已连接");
       resize();
       t.focus();
     };
     ws.onmessage = (e) => {
       const d: unknown = e.data;
+      if (d === "\u0000momo-ended") {
+        set("远端会话已结束");
+        return;
+      }
       t.write(typeof d === "string" ? d : new Uint8Array(d as ArrayBuffer));
     };
     const capture = () => {
@@ -67,7 +73,7 @@ export function Shell({
     observer.observe(ref.current!);
     const parsed = t.onWriteParsed(capture);
     ws.onclose = () => {
-      set("连接已关闭");
+      set((old) => (old === "远端会话已结束" ? old : "连接已断开"));
       closed.current();
     };
     send.current = (d) => {
@@ -105,6 +111,7 @@ export function Shell({
       <div className="status">
         {account && account + "@"}
         {tab.host} · {status}
+        {size ? " · " + size : ""}
       </div>
       <div className="shell" ref={ref} />
       <div className="keys">

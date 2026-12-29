@@ -344,7 +344,14 @@ const app = Bun.serve<{ id: string; login: string }>({
         if (ws.send(v) === 0) ws.close();
       };
       s.ch.on("data", send);
-      s.ch.once("close", () => ws.close());
+      s.ch.once("close", () => {
+        try {
+          ws.send("\u0000momo-ended");
+        } catch {
+          // WS 已断开时无需再通知
+        }
+        ws.close();
+      });
       const timer = setInterval(() => {
         if (
           !sessions.has(s.id) ||

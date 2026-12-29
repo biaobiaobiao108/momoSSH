@@ -213,6 +213,9 @@ type Session = {
   state: string;
   last: number;
   signal?: string;
+  // unknown 原因：channel_error 通道出错，closed_without_exit 关闭时无退出码；
+  // 服务重启后从 DB 读出的历史 unknown 在 recover 时补 server_restarted。
+  reason?: string;
 };
 export const sessions = new Map<string, Session>();
 export function view(s: Session) {
@@ -225,6 +228,9 @@ export function view(s: Session) {
     kind: s.kind,
     cursor: s.total,
     stderrCursor: s.errorTotal,
+    ...(s.state === "unknown"
+      ? { reason: s.reason ?? "closed_without_exit" }
+      : {}),
   };
 }
 export function resize(s: Session, cols: number, rows: number) {
@@ -626,7 +632,10 @@ export async function start(
       s.signal = sig;
     });
     ch.on("error", () => {
-      if (s.state === "running") s.state = "unknown";
+      if (s.state === "running") {
+        s.state = "unknown";
+        s.reason = "channel_error";
+      }
     });
     ch.once("close", (code?: number) => {
       if (typeof code === "number") s.code = code;
@@ -738,7 +747,12 @@ export async function recover(actor: string, id: string) {
   if (!row) throw Error("任务不存在");
   const job = JSON.parse(row.v) as ReturnType<typeof read> & {
     tracked: boolean;
+    reason?: string;
   };
+  // 落盘时state=unknown且是本进程重启后读出的历史任务：原因不在记录内，
+  // 以 server_restarted 呈现，不改写退出码（仍为 null），不伪造结果。
+  // tracked 任务下方若查到远端 status 会改写为 succeeded/failed 并清掉该呈现。
+  if (job.state === "unknown" && !job.reason) job.reason = "server_restarted";
   target(job.host);
   if (job.tracked && job.state === "unknown" && /^[a-f0-9]{64}$/.test(id)) {
     const result = await start(
@@ -756,6 +770,7 @@ export async function recover(actor: string, id: string) {
     ) {
       job.exitCode = Number(result.stdout);
       job.state = job.exitCode === 0 ? "succeeded" : "failed";
+      delete job.reason;
       jobUpdate.run(JSON.stringify(job), id);
     }
   }

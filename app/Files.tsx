@@ -166,13 +166,25 @@ export function Files({ host }: { host: string }) {
       };
     }
   }, [file]);
+  const openSeq = useRef(0);
+  const openAbort = useRef<AbortController | null>(null);
   async function open(p: string) {
-    const r = await api<{ version: string; data: string }>("read_file", {
-      host,
-      path: p,
-      limit: 8388608,
-      base64: true,
-    });
+    const n = ++openSeq.current;
+    openAbort.current?.abort();
+    const controller = new AbortController();
+    openAbort.current = controller;
+    const r = await api<{ version: string; data: string }>(
+      "read_file",
+      {
+        host,
+        path: p,
+        limit: 8388608,
+        base64: true,
+      },
+      controller.signal,
+    );
+    // 慢响应不得覆盖后来打开的文件（序号守卫，与目录列表一致）
+    if (openSeq.current !== n) return;
     if (!r.version) throw Error("文件超过编辑上限，请下载");
     const bytes = b64decode(r.data);
     setFile({
@@ -376,15 +388,21 @@ export function Files({ host }: { host: string }) {
                         advance(offset, f.size);
                       } while (offset < f.size);
                     } catch (e) {
-                      if (id)
-                        await api("upload_chunk", {
-                          host,
-                          path: dest,
-                          id,
-                          offset,
-                          data: "",
-                          cancel: true,
-                        });
+                      if (id) {
+                        // 末块可能已落盘只是响应丢失：先以 cancel 查询完成记录
+                        const c = await api<{ alreadyCompleted?: boolean }>(
+                          "upload_chunk",
+                          {
+                            host,
+                            path: dest,
+                            id,
+                            offset,
+                            data: "",
+                            cancel: true,
+                          },
+                        ).catch(() => undefined);
+                        if (c?.alreadyCompleted) return;
+                      }
                       throw e;
                     }
                   },

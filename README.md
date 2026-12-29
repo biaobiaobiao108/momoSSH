@@ -82,7 +82,7 @@ url = "https://ssh.example.com/mcp/<TOKEN>"
 
 - `exec_command` 默认每个输出流返回 16384 个 UTF-16 代码单元，`limit` 可设为 2 至 32768。遇到 `hasMore`，将上页的 `id`、`cursor` 和 `stderrCursor` 传给 `read_output`。两个游标分别对应 stdout 和 stderr，`total` 和 `stderrTotal` 为累计长度。`truncated` 表示请求的旧内容已超出保留范围。最多缓存 64 条需要续读的命令结果，空闲 10 分钟后回收，重启或重置连接会清除缓存。
 - `exec_batch` 接受 `hosts` 和单个 `command` 或数组 `commands`。每台设备按顺序独立执行，各命令不共享 Shell 状态。最多 16 台并发、合计 64 次执行。数组模式按主机顺序和从 0 开始的 `index` 返回结果。`stopOnError: true` 只停止失败设备后续命令。
-- 长任务使用 start_job 后直接调用 read_job_log，检查 state 与 exitCode，未知时先核实远端状态，避免重复提交。`get_job` 和 `read_job_log` 可传 `waitMs` 等待结束，最长 60000 毫秒。等待超时不会停止任务。`read_session` 和 `write_session` 支持 `match` 等待指定文本，默认等待 15 秒。写入后只匹配新输出。日志和终端续读沿用双游标。
+- 长任务使用 start_job 后直接调用 read_job_log，检查 state、exitCode 与 reason：`channel_error` 通道出错、`closed_without_exit` 关闭无退出码、`server_restarted` 本进程重启后读出的历史记录。Linux 后台任务把退出码写到远端 status 文件，断线后可续查；Windows 后台任务绑定 SSH 通道，断开后为 unknown，不自动重试。`get_job` 和 `read_job_log` 可传 `waitMs` 等待结束，最长 60000 毫秒。等待超时不会停止任务。`read_session` 和 `write_session` 支持 `match` 等待指定文本，默认等待 15 秒。写入后只匹配新输出。日志和终端续读沿用双游标。
 - `read_file` 以字节为单位接收 offset 和 limit。下次传回返回值中的 offset，避免切断 UTF-8 字符。二进制文件设 `base64: true`。只在完整读取时返回可用于覆盖校验的 version。
 - 命令、批量命令及日志的 `mode` 支持 `full`、`summary`、`tail` 和 `head_tail`。批量命令按执行数平分总计 65536 个 UTF-16 代码单元的双流预算，显式 limit 同样受限。`cropped` 表示本页裁剪，`truncated` 表示旧输出已淘汰。尾段起点为 tailStart、stderrTailStart。双游标指向连续读取的下一位置，切回 full 可补读省略内容，可能再次读到尾段。
 - PTY 的 match 可命中输入回显，无法证明命令完成。read_session 可指定 `until: "output"` 或 `until: "closed"`。在空闲 POSIX Shell 提示符用 write_session 传 `completion: true` 和不含回车的单行 data。服务通过 sh -c 子进程运行命令并检测带随机标记的退出码。子进程内的目录、变量变更不会保留。仅 `reason: "completed"` 且 `commandExitCode: 0` 表示成功，null 表示未知。等待超时不会停止命令。
@@ -95,7 +95,7 @@ url = "https://ssh.example.com/mcp/<TOKEN>"
 
 - 停止容器后备份 data 卷内整个目录，另行保管 .vault/secret.key 和 .env。恢复时停机还原同一组文件，并在隔离网络更换 MCP_TOKEN。
 - 管理员在审计记录页按 rowid 游标分页查看审计摘要（每页 50 条，加载更多续读，筛选选项由服务端统计返回），点击请求 ID 或输入完整 ID 查询保留期内的详情。工具调用按 requestId 关联开始和结果，SQLite WAL 使用 FULL 同步提交，数据库及 `-wal`/`-shm` 权限收紧为 600、数据目录权限收紧为 700。命令与路径用 JSON 序列化后的 SHA-256 标识，记录版本、备份标识及可用退出码，不记录环境变量值或输出正文。起始审计失败会拒绝操作，结束与错误审计失败时先核实远端结果。审计保留 90 天，任务记录保留 30 天且最多 200 条、总量 64 MiB，超出淘汰最旧的已结束任务。任务输出可能含敏感内容，需保护数据卷。POSIX 作业使用 sh 并将退出码写入远端 ~/.momo-ssh/jobs 下的独立目录，远端状态和文件备份由用户管理。
-- 编辑上限 8 MiB。浏览器按 1 MiB 分块上传下载，每个文件最多并发下载 6 块，浏览器仍需组装完整文件。上传空闲 15 分钟或收到 SIGTERM 时尝试清理空闲上传，中断上传可能遗留 .momo- 临时文件。跨设备复制先写入目标目录的临时文件，流式计算 SHA-256 并回读校验、比对源文件复制前后的大小与修改时间，校验通过后才发布到目标路径，目标已存在时拒绝。同一进程内 Web 与 MCP 按目标设备连接端点（地址:端口:用户名）串行执行文件写操作，同机不同别名共用同一串行键。其他实例、外部编辑器、Shell 仍可并发修改，末次版本校验与发布之间存在窗口。覆盖需要 OpenSSH 原子重命名扩展，新建优先使用硬链接，回退行为取决于 SFTP 服务端。文件备份位于原目录，写入失败时临时文件与备份一并清理，无法保证扩展属性及 ACL 保留。无 SFTP 时使用 Shell。
+- 编辑上限 8 MiB。浏览器按 1 MiB 分块上传下载，每个文件最多并发下载 6 块，浏览器仍需组装完整文件。上传空闲 15 分钟或收到 SIGTERM 时尝试清理空闲上传；服务重启遗留在目标目录的过期 .momo- 临时文件在该目录下次新上传首块时回收。单个上传文件上限 8 GiB、全部未完成上传合计 16 GiB、单个操作者最多 32 个在途上传会话，超限拒绝。发布成功后 15 分钟内重复提交同一上传 ID 的 finish 或 cancel 返回原完成结果（`alreadyCompleted`），不把响应丢失误报为失败；该记录为内存态，重启后不承诺。跨设备复制先写入目标目录的临时文件，流式计算 SHA-256 并回读校验、比对源文件复制前后的大小与修改时间，校验通过后才发布到目标路径，目标已存在时拒绝。同一进程内 Web 与 MCP 按目标设备连接端点（地址:端口:用户名）串行执行文件写操作，同机不同别名共用同一串行键。其他实例、外部编辑器、Shell 仍可并发修改，末次版本校验与发布之间存在窗口。覆盖需要 OpenSSH 原子重命名扩展，新建优先使用硬链接，回退行为取决于 SFTP 服务端。文件备份位于原目录，写入失败时临时文件与备份一并清理，无法保证扩展属性及 ACL 保留。无 SFTP 时使用 Shell。
 - PTY 空闲一小时后回收。输出只保留最近 524288 个 stdout 字符及 65536 个 stderr 字符。需要更完整的日志时在目标设备重定向到文件。设备系统标记为 Windows/PowerShell 时，先探测 `pwsh`（结果按连接缓存 5 分钟）：交互终端开 PowerShell 7（`pwsh -NoLogo`），不可用回退 `powershell`（5.1），再回退服务端默认 Shell；`exec_command`/`start_job`/`exec_batch` 同样选定 Shell 非交互执行：命令经 stdin 交子进程以脚本块运行并捕获双流，避免默认 cmd 的 936 代码页乱码，命令仍按 PowerShell 语法书写。
 
 ## 开发

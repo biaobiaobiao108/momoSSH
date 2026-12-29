@@ -576,7 +576,7 @@ function register(server?: McpServer, actor = "") {
   tool(
     "start_job",
     "启动后台任务",
-    "启动后台任务并立即返回任务 ID，不等待结束；直接用 read_job_log 带 waitMs 查询状态和日志。",
+    "启动后台任务并立即返回任务 ID，不等待结束；直接用 read_job_log 带 waitMs 查询状态和日志。Linux 后台任务把退出码写入远端 status 文件，连接中断后仍可续查（tracked=true）；Windows 后台任务绑定 SSH 通道，断开或本进程重启后状态为 unknown、无退出码，不要自动重试，先核实远端状态。",
     cmd,
     false,
     (a, p) => start(a, p.host, "job", command(p), p.timeoutMs ?? 0),
@@ -626,7 +626,7 @@ function register(server?: McpServer, actor = "") {
       job ? "read_job_log" : "read_session",
       job ? "读取任务日志" : "读取终端输出",
       job
-        ? "分页读取任务日志（stdout 与 stderr 双游标），可带 waitMs 等待结束；等待超时不停止任务。已结束的任务读落盘记录，只能查状态与日志。"
+        ? "分页读取任务日志（stdout 与 stderr 双游标），可带 waitMs 等待结束；等待超时不停止任务。state=unknown 时看 reason：channel_error=通道出错，closed_without_exit=关闭时无退出码，server_restarted=本进程重启后读出的历史记录。已结束的任务读落盘记录，只能查状态与日志。"
         : "读取终端输出；带 match 时等待新输出出现匹配文本（默认等 15000 毫秒），reason 为 matched、timeout 或 finished。",
       {
         ...id,
@@ -888,7 +888,28 @@ function register(server?: McpServer, actor = "") {
   };
   const readItem = z.strictObject(readOptions);
   async function readFile(f: SFTPWrapper, p: z.infer<typeof readItem>) {
-    const { bytes, ...meta } = await readRange(f, p.path, p.offset, p.limit);
+    // offset 落在多字节字符中间时向前回探至字符边界，返回的 offset 为真实下一位置，
+    // 客户端以回参 offset 续读即可拼接出完整文本；不回退会 fatal 解码整页失败。
+    let start = p.offset;
+    if (!p.base64 && p.offset > 0) {
+      const back = Math.min(3, p.offset);
+      const pre = await readRange(f, p.path, p.offset - back, back);
+      for (let i = pre.bytes.length - 1; i >= 0; i--) {
+        const b = pre.bytes[i]!;
+        if ((b & 0xc0) !== 0x80) {
+          const need = b < 0x80 ? 1 : b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : 2;
+          const have = pre.bytes.length - i;
+          if (have < need) start = p.offset - have;
+          break;
+        }
+      }
+    }
+    const { bytes, ...meta } = await readRange(
+      f,
+      p.path,
+      start,
+      p.limit + (start < p.offset ? p.offset - start : 0),
+    );
     const complete = meta.offset === meta.size;
     const data = p.base64
       ? bytes.toString("base64")
@@ -899,7 +920,7 @@ function register(server?: McpServer, actor = "") {
     if (bytes.length && !data.length) throw Error("请增大 limit 或使用 base64");
     return {
       ...meta,
-      offset: p.base64 ? meta.offset : p.offset + Buffer.byteLength(data),
+      offset: p.base64 ? meta.offset : start + Buffer.byteLength(data),
       version: p.offset === 0 && complete ? hash(bytes) : undefined,
       data,
     };
@@ -965,7 +986,7 @@ function register(server?: McpServer, actor = "") {
   tool(
     "write_file",
     "写入文件",
-    "写入文件：无 version 时只新建，已存在则拒绝；带 version 时校验摘要一致后覆盖并留下 .bak 备份。base64=true 时 data 按 base64 解码。返回新内容 version 与 backup 路径。",
+    "写入文件：无 version 时只新建，已存在则拒绝；带 version 时校验摘要一致后覆盖并留下 .bak 备份。base64=true 时 data 按 base64 解码（严格校验）。版本校验只约束本进程写者与发布前的远端状态，外部 SSH/Shell 在校验与重命名之间修改仍可能竞争。返回新内容 version 与 backup 路径。",
     {
       ...file,
       data: str,
