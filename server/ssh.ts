@@ -465,19 +465,24 @@ export async function winShell(
 }
 // 把命令包进选定 Shell：-EncodedCommand（UTF-16LE base64）绕过引号问题。
 // 输出编码在脚本内部设置（无此启动参数，带上会以 64 退出）。
-// 错误流在脚本内捕获后以纯文本写出 stderr：-NonInteractive 下错误以 CLIXML 序列化，
-// 直接透传不可读。捕获后 $? 与 $LASTEXITCODE 需在同一语句组内先行保存，
-// 任一赋值都会刷新 $?。原生命令退出码优先透传，其次 $? 失败归一为 1。
+// 错误流经临时文件单独捕获：stdout 直接透传不进管道（进管道会把普通输出当错误并
+// 掩盖原命令失败状态）；错误在 try/catch 内转纯文本，捕获后写回 stderr，
+// 绕过 -NonInteractive 下的 CLIXML 序列化。
+// 退出码在捕获 $? 的同一语句组内与 $LASTEXITCODE 一并保存（任一赋值刷新 $?），
+// 原生命令退出码优先透传，其次命令失败归一为 1。
 export function wrapWindowsCommand(shell: string, command: string) {
   const wrapped =
     "$global:LASTEXITCODE = $null\n" +
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
     "$OutputEncoding = [Console]::OutputEncoding\n" +
-    "$errs = & { " +
+    "$ef = [IO.Path]::GetTempFileName()\n" +
+    "$failed = $false\n" +
+    "$ok = $true; $rc = $null\n" +
+    "try { & { " +
     command +
-    " } 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { $_ } }\n" +
-    "$ok = $?; $rc = $LASTEXITCODE\n" +
-    "foreach ($e in $errs) { [Console]::Error.WriteLine($e) }\n" +
+    " } 2>$ef; $ok = $?; $rc = $LASTEXITCODE } catch { $failed = $true; $ok = $false; $rc = $LASTEXITCODE; $_ | Out-String | Add-Content -LiteralPath $ef -Encoding utf8 }\n" +
+    "if ($failed) { $ok = $false }\n" +
+    "if (Test-Path -LiteralPath $ef) { Get-Content -LiteralPath $ef -Encoding utf8 | ForEach-Object { [Console]::Error.WriteLine($_) }; Remove-Item -LiteralPath $ef -Force }\n" +
     "if ($null -ne $rc) { exit $rc }\nif (-not $ok) { exit 1 }";
   const encoded = Buffer.from(wrapped, "utf16le").toString("base64");
   return shell + " -NoLogo -NonInteractive -EncodedCommand " + encoded;

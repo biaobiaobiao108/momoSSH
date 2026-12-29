@@ -228,8 +228,10 @@ test("pinned SSH exec and terminal", async () => {
   expect(inner.indexOf("$OutputEncoding")).toBeLessThan(
     inner.indexOf("Write-Output 你好"),
   );
-  // 错误流捕获解码为纯文本，$? 先于 $LASTEXITCODE 保存（任一赋值刷新 $?）
-  expect(inner).toContain("2>&1");
+  // 错误流经临时文件捕获并转纯文本；命令不得进 2>&1 管道（会吞 stdout 并掩盖失败）
+  expect(inner).not.toContain("2>&1");
+  expect(inner).toContain("2>$ef");
+  expect(inner).toContain("catch");
   expect(inner).toContain("[Console]::Error.WriteLine");
   expect(inner.indexOf("$ok = $?")).toBeLessThan(
     inner.indexOf("$rc = $LASTEXITCODE"),
