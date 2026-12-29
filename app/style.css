@@ -12,6 +12,43 @@
   --mint: light-dark(#006c5e,#62efd1);
   --soft: light-dark(#d9f3ec,#19473f);
   --glass: light-dark(#f3f7f9c9,#20262dd9);
+  --accent: #087868;
+  --accent-hover: #056656;
+  --on-accent: #fff;
+  --focus-ring: #19b99880;
+  --danger: light-dark(#bd2929, #ff9185);
+  --danger-bg: #af3434;
+  --term-bg: #11161d;
+  --term-ink: #deecee;
+  --term-status: #a4cdc8;
+  --term-cursor: #5ee2c1;
+  --nav-dark: #152532;
+  --nav-dark-hover: #233745;
+  --nav-accent: #61ebca;
+  --session-sub: #94ead5;
+  --scrim: #06162340;
+  --sel-bg: light-dark(#fff9, #ffffff14);
+  --skeleton-bg: light-dark(#fffc, #ffffff14);
+  --press-shadow: inset 0 2px 5px #0001;
+  --seg-shadow: 0 1px 4px #0002;
+  --card-shadow: 0 2px 6px #102c4205;
+  --menu-shadow: 0 9px 35px #0002;
+  --dialog-shadow: 0 24px 100px #0003;
+  --primary-shadow: 0 2px 5px #00846b25, inset 0 1px #ffffff30;
+  --primary-hover-shadow: 0 4px 14px #08786836;
+  --login-shadow: 0 28px 90px #12313e19, inset 0 1px #fff6;
+  --accent-drop: drop-shadow(0 8px 12px #08786835);
+  --glow-frame:
+    radial-gradient(ellipse at 5% 3%, #4fdfc443, transparent 52%),
+    radial-gradient(ellipse at 85% 100%, #90abff32, transparent 60%);
+  --glow-welcome:
+    radial-gradient(ellipse at 22% 19%, #63e0c36b, transparent 52%),
+    radial-gradient(ellipse at 76% 85%, #84a8ed62, transparent 58%);
+  --empty-tint: linear-gradient(165deg, #47e9bc0d, transparent 64%);
+  --art-grad: linear-gradient(140deg, #54edc8, #0db493);
+  --art-ink: #0c393c;
+  --end-hover-bg: #ffffff22;
+  --end-ink: #bad2d5;
   --shadow: 0 8px 26px #102c4210,0 1px 3px #102c4209;
   --ease: cubic-bezier(.2,.8,.2,1);
   --fast: 140ms;
@@ -118,11 +155,11 @@ summary:hover {
 button:active:not(:disabled),
 summary:active {
   transform: scale(0.94);
-  box-shadow: inset 0 2px 5px #0001;
+  box-shadow: var(--press-shadow);
 }
 :focus-visible,
 .search:focus-within {
-  outline: 3px solid #19b99880;
+  outline: 3px solid var(--focus-ring);
   outline-offset: 2px;
 }
 button:disabled {
@@ -130,15 +167,13 @@ button:disabled {
   cursor: default;
 }
 .primary {
-  background: #087868;
-  color: #fff;
-  box-shadow:
-    0 2px 5px #00846b25,
-    inset 0 1px #ffffff30;
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: var(--primary-shadow);
 }
 .primary:hover {
-  background: #056656;
-  box-shadow: 0 4px 14px #08786836;
+  background: var(--accent-hover);
+  box-shadow: var(--primary-hover-shadow);
 }
 .tint,
 .selected {
@@ -146,7 +181,7 @@ button:disabled {
   background: var(--soft);
 }
 .danger {
-  color: light-dark(#bd2929, #ff9185);
+  color: var(--danger);
 }
 input:not([type="checkbox"], [type="range"]),
 select,
@@ -183,33 +218,26 @@ input[type="checkbox"] {
 .frame {
   height: 100dvh;
   display: flex;
-  background:
-    radial-gradient(ellipse at 5% 3%, #4fdfc443, transparent 52%),
-    radial-gradient(ellipse at 85% 100%, #90abff32, transparent 60%),
-    var(--base);
+  background: var(--glow-frame), var(--base);
 }
 .welcome {
   align-items: center;
   justify-content: center;
-  background:
-    radial-gradient(ellipse at 22% 19%, #63e0c36b, transparent 52%),
-    radial-gradient(ellipse at 76% 85%, #84a8ed62, transparent 58%), var(--base);
+  background: var(--glow-welcome), var(--base);
 }
 .login {
   padding: 42px 34px;
   width: min(388px, 92vw);
   border-radius: 28px;
   background: var(--glass);
-  box-shadow:
-    0 28px 90px #12313e19,
-    inset 0 1px #fff6;
+  box-shadow: var(--login-shadow);
   backdrop-filter: blur(28px);
   text-align: center;
   animation: enter 320ms var(--ease);
 }
 .login img {
   margin: auto;
-  filter: drop-shadow(0 8px 12px #08786835);
+  filter: var(--accent-drop);
 }
 .login p {
   margin: -14px 0 10px;
@@ -262,7 +290,7 @@ aside button svg {
   color: var(--muted);
 }
 aside .selected {
-  background: light-dark(#fff9, #ffffff14);
+  background: var(--sel-bg);
   box-shadow: var(--shadow);
   font-weight: 600;
 }
@@ -366,7 +394,7 @@ section {
 }
 .seg .selected {
   background: var(--paper);
-  box-shadow: 0 1px 4px #0002;
+  box-shadow: var(--seg-shadow);
 }
 .grid {
   display: grid;
@@ -381,7 +409,7 @@ article,
   background: var(--paper);
   border-radius: 15px;
   padding: 16px 18px;
-  box-shadow: 0 2px 6px #102c4205;
+  box-shadow: var(--card-shadow);
   overflow-wrap: anywhere;
 }
 article + article {
@@ -403,22 +431,22 @@ article + article {
   border: 0;
 }
 .session {
-  background: #152532;
+  background: var(--nav-dark);
   color: white;
   min-height: 84px;
 }
 .session:hover {
-  background: #233745;
+  background: var(--nav-dark-hover);
 }
 .session svg:first-child {
-  color: #61ebca;
+  color: var(--nav-accent);
 }
 .empty {
   align-items: center;
   justify-content: center;
   gap: 14px;
   min-height: clamp(260px, 48vh, 480px);
-  background: linear-gradient(165deg, #47e9bc0d, transparent 64%), var(--paper);
+  background: var(--empty-tint), var(--paper);
   color: var(--muted);
 }
 .empty h2 {
@@ -450,8 +478,8 @@ article + article {
 .art svg:nth-child(2) {
   z-index: 1;
   transform: scale(1.15);
-  background: linear-gradient(140deg, #54edc8, #0db493);
-  color: #0c393c;
+  background: var(--art-grad);
+  color: var(--art-ink);
   margin: 0 -6px;
 }
 .art svg:last-child {
@@ -509,7 +537,7 @@ article details > div {
   position: absolute;
   right: 0;
   background: var(--paper);
-  box-shadow: 0 9px 35px #0002;
+  box-shadow: var(--menu-shadow);
   border: 1px solid var(--line);
   padding: 5px;
   border-radius: 13px;
@@ -529,12 +557,12 @@ dialog {
   width: 430px;
   color: inherit;
   background: var(--paper);
-  box-shadow: 0 24px 100px #0003;
+  box-shadow: var(--dialog-shadow);
   animation: enter var(--move) var(--ease);
 }
 dialog::backdrop,
 .shade {
-  background: #06162340;
+  background: var(--scrim);
   backdrop-filter: blur(5px);
   animation: fade var(--move);
 }
@@ -597,7 +625,7 @@ fieldset {
   overflow-wrap: anywhere;
 }
 .toast.danger {
-  background: #af3434;
+  background: var(--danger-bg);
   color: white;
 }
 .workspace,
@@ -633,7 +661,7 @@ section > header,
   flex-direction: column;
 }
 .pane {
-  background: #11161d;
+  background: var(--term-bg);
   padding: 8px;
   animation: fade var(--move);
 }
@@ -643,7 +671,7 @@ section > header,
 }
 .status {
   order: 2;
-  color: #a4cdc8;
+  color: var(--term-status);
   font: 12px monospace;
   padding: 8px;
 }
@@ -723,8 +751,8 @@ th {
   min-width: 0;
 }
 pre {
-  background: #11161d;
-  color: #deecee;
+  background: var(--term-bg);
+  color: var(--term-ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   border-radius: 14px;
@@ -901,7 +929,7 @@ aside {
   left: 14px;
   right: 14px;
   top: 0;
-  background: light-dark(#fffc, #ffffff14);
+  background: var(--skeleton-bg);
   box-shadow: var(--shadow);
   border-radius: 10px;
   pointer-events: none;
@@ -922,7 +950,7 @@ aside .selected {
 }
 .session small {
   font: 12px monospace;
-  color: #94ead5;
+  color: var(--session-sub);
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -1040,11 +1068,11 @@ nav {
   top: 50%;
   translate: 0 -50%;
   right: 6px;
-  color: #bad2d5;
+  color: var(--end-ink);
   padding: 8px;
 }
 .sessionBox .end:hover {
-  background: #ffffff22;
+  background: var(--end-hover-bg);
   color: white;
 }
 .workspace:not([hidden]),

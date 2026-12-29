@@ -1,6 +1,7 @@
 import type { SFTPWrapper, Stats } from "ssh2";
 import { createHash } from "node:crypto";
 import { pipeline } from "node:stream/promises";
+import { Transform } from "node:stream";
 import { cb, publish } from "./ssh";
 import { token, hash } from "./store";
 const pending = new Map<
@@ -189,12 +190,41 @@ export async function copyFile(
   const tmp = to + ".momo-" + token();
   const handle = await cb<Buffer>((done) => dest.open(tmp, "wx", 0o600, done));
   try {
+    const before = await cb<Stats>((done) => source.stat(path, done));
+    if (!before.isFile()) throw Error("需要普通文件");
+    const digest = createHash("sha256");
+    let sent = 0;
+    const tap = new Transform({
+      transform(chunkData, _enc, done) {
+        sent += (chunkData as Buffer).length;
+        digest.update(chunkData as Buffer);
+        done(null, chunkData);
+      },
+    });
     await pipeline(
       source.createReadStream(path),
+      tap,
       dest.createWriteStream(tmp, { handle }),
       { signal },
     );
     signal?.throwIfAborted();
+    const after = await cb<Stats>((done) => source.stat(path, done));
+    if (
+      after.size !== before.size ||
+      after.mtime !== before.mtime ||
+      sent !== before.size
+    )
+      throw Error("源文件在复制过程中发生变化");
+    const verify = createHash("sha256");
+    let received = 0;
+    for await (const b of dest.createReadStream(tmp)) {
+      signal?.throwIfAborted();
+      received += (b as Buffer).length;
+      verify.update(b as Buffer);
+    }
+    signal?.throwIfAborted();
+    if (received !== sent || verify.digest("hex") !== digest.digest("hex"))
+      throw Error("复制校验失败");
     await publish(dest, tmp, to);
   } catch (error) {
     try {

@@ -17,6 +17,10 @@ import { buffered, checkJumps, connect, reset, sessions, resize } from "./ssh";
 import { z } from "zod";
 const origin = new URL(process.env.PUBLIC_URL || "http://localhost:3000")
   .origin;
+const originHost = new URL(origin).host;
+// 仅当部署明确声明入口是可信反向代理时才采信 X-Forwarded-For 首跳，否则按连接来源限流。
+// 反代部署下直连来源恒为代理回环地址，必须由运维显式开启 TRUSTED_PROXY=1。
+const trustedProxy = process.env.TRUSTED_PROXY === "1";
 const password = process.env.ADMIN_PASSWORD;
 if (!password || password.length < 16) throw Error("ADMIN_PASSWORD 至少 16 位");
 const mcpToken = process.env.MCP_TOKEN || "";
@@ -99,6 +103,9 @@ const app = Bun.serve<{ id: string; login: string }>({
       if (req.headers.has("origin") && req.headers.get("origin") !== origin)
         return reply({ error: "Origin" }, 403);
       if (path.startsWith("/mcp/")) {
+        // Host 头须与 PUBLIC_URL 主机一致；无 Origin 的重绑定请求在此拒绝，不依赖 SDK 配置
+        if (req.headers.get("host") !== originHost)
+          return reply({ error: "Host" }, 403);
         if (!tokenOk(path.slice(5)))
           return reply({}, limited("unauthorized", 120) ? 429 : 401);
         if (limited("mcp", 600)) return reply({}, 429);
@@ -155,11 +162,15 @@ const app = Bun.serve<{ id: string; login: string }>({
       const login =
         new Bun.CookieMap(req.headers.get("cookie") || "").get("momo") || "";
       if (path === "/login" && req.method === "POST") {
-        const src = server.requestIP(req)?.address || "unknown";
+        const forwarded = trustedProxy
+          ? req.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
+          : undefined;
+        const src = forwarded || server.requestIP(req)?.address || "unknown";
         if (limited("login:" + src, 12))
           return reply({ error: "请稍后再试" }, 429);
         if (!(await Bun.password.verify(await req.text(), digest)))
           return reply({ error: "密码错误" }, 401);
+        buckets.delete("login:" + src);
         const id = token();
         logins.set(id, Date.now() + 43200000);
         return reply({}, 200, cookie(id));

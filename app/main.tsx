@@ -273,7 +273,16 @@ function App() {
       </main>
     );
   const hosts = state.hosts,
-    groups = Object.groupBy(hosts, (h) => h.group || "未分组"),
+    groups = (() => {
+      const map = new Map<string, Host[]>();
+      for (const h of hosts) {
+        const name = h.group || "未分组";
+        const list = map.get(name);
+        if (list) list.push(h);
+        else map.set(name, [h]);
+      }
+      return Object.fromEntries(map);
+    })(),
     target = hosts.find((h) => h.enabled && h.id === host);
   const filtered = hosts.filter((h) =>
     [h.id, h.address, h.group, h.os]

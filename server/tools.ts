@@ -1,4 +1,10 @@
-import { search, filters, searchOptions, contentOptions } from "./search";
+import {
+  search,
+  filters,
+  searchOptions,
+  contentOptions,
+  listEntries,
+} from "./search";
 import type { SFTPWrapper } from "ssh2";
 import { toolResult } from "./response";
 import { copyFile, readRange, range, chunk } from "./transfer";
@@ -197,17 +203,24 @@ function details(input: unknown): unknown {
   return out;
 }
 const writes = new Map<string, Promise<void>>();
-// 设备级串行化也覆盖目录重命名、相对路径和符号链接别名。
+// 按设备连接端点（地址:端口:用户名）串行化，同机多别名共用同一把锁，
+// 也覆盖目录重命名、相对路径和符号链接别名。设备不存在时退回别名，
+// 后续 target() 校验会拒绝该请求。
+function writeKey(hostId: string) {
+  const h = allowed().find((x) => x.id === hostId);
+  return h ? h.address + ":" + h.port + ":" + h.username : hostId;
+}
 async function serialize(host: string, run: () => Promise<unknown>) {
-  const prior = writes.get(host);
+  const key = writeKey(host);
+  const prior = writes.get(key);
   const { promise, resolve } = Promise.withResolvers<void>();
-  writes.set(host, promise);
+  writes.set(key, promise);
   try {
     await prior;
     return await run();
   } finally {
     resolve();
-    if (writes.get(host) === promise) writes.delete(host);
+    if (writes.get(key) === promise) writes.delete(key);
   }
 }
 type Handler = (
@@ -268,7 +281,15 @@ function register(server?: McpServer, actor = "") {
           ? await serialize("toHost" in p ? String(p.toHost) : h, perform)
           : await perform();
       } catch (e) {
-        audit(who, label, key, "error", requestId, { code: errorCode(e) });
+        try {
+          audit(who, label, key, "error", requestId, { code: errorCode(e) });
+        } catch (auditError) {
+          throw new AggregateError(
+            [e, auditError],
+            "操作失败且错误审计写入失败",
+            { cause: auditError },
+          );
+        }
         throw e;
       }
       audit(
@@ -744,7 +765,7 @@ function register(server?: McpServer, actor = "") {
     true,
     (a, p, signal) =>
       use(a, p.host, async (f) => {
-        if (!a) return cb((done) => f.readdir(p.path, done));
+        if (!a) return listEntries(f, p.path, signal);
         return search(f, p, signal);
       }),
   );
@@ -1087,11 +1108,17 @@ function register(server?: McpServer, actor = "") {
 }
 register();
 export function message(e: unknown) {
-  return e instanceof z.ZodError
-    ? "输入格式错误"
-    : e instanceof Error
-      ? e.message
-      : "操作失败";
+  if (e instanceof z.ZodError) {
+    const issue = e.issues[0];
+    if (!issue) return "输入格式错误";
+    const at = issue.path.length ? issue.path.join(".") + ": " : "";
+    return "输入格式错误（" + at + issue.message + "）";
+  }
+  if (e instanceof AggregateError) {
+    const first: unknown = e.errors[0];
+    return first instanceof Error ? first.message : "操作失败";
+  }
+  return e instanceof Error ? e.message : "操作失败";
 }
 export function invoke(key: string, p: unknown, signal?: AbortSignal) {
   const fn = actions.get(key);
@@ -1099,18 +1126,22 @@ export function invoke(key: string, p: unknown, signal?: AbortSignal) {
   return fn("", p, signal);
 }
 export function mcp() {
-  return createMcpHandler(() => {
-    const server = new McpServer(
-      {
-        name: "momo-ssh",
-        title: "MoMo SSH",
-        version: packageJson.version,
-      },
-      {
-        instructions: MCP_INSTRUCTIONS,
-      },
-    );
-    register(server, "mcp");
-    return server;
-  });
+  return createMcpHandler(
+    () => {
+      const server = new McpServer(
+        {
+          name: "momo-ssh",
+          title: "MoMo SSH",
+          version: packageJson.version,
+        },
+        {
+          instructions: MCP_INSTRUCTIONS,
+        },
+      );
+      register(server, "mcp");
+      return server;
+    },
+    // 与 Bun 入口 16 MiB 上限对齐：8 MiB 文件的 base64 约 11 MiB，需要超过 SDK 默认 4 MiB
+    { maxRequestBodySize: 16 * 1024 * 1024 },
+  );
 }

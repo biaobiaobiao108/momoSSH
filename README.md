@@ -36,6 +36,8 @@ docker compose logs --tail=30 momo
 
 MCP 每分钟允许 600 次已认证请求。未通过认证的请求独立计数，每分钟超过 120 次返回 429。
 
+登录限流每分钟 12 次。直连部署按连接来源计数；经 1Panel/OpenResty 等反向代理部署时须同时设置 `TRUSTED_PROXY=1`，服务才采信 `X-Forwarded-For` 首跳地址分开计数，否则所有登录共用代理回环地址这一限额。仅当代理会改写该头且入口只接受代理流量时开启此选项，直连暴露时不要开启。
+
 ## 1Panel / OpenResty
 
 在 HTTPS 站点内配置以下 location。确认上游 CDN、WAF、访问日志、错误跟踪及监控均不保存 MCP 请求路径，禁止将完整 MCP 链接发到聊天或工单。
@@ -85,15 +87,15 @@ url = "https://ssh.example.com/mcp/<TOKEN>"
 - 命令、批量命令及日志的 `mode` 支持 `full`、`summary`、`tail` 和 `head_tail`。批量命令按执行数平分总计 65536 个 UTF-16 代码单元的双流预算，显式 limit 同样受限。`cropped` 表示本页裁剪，`truncated` 表示旧输出已淘汰。尾段起点为 tailStart、stderrTailStart。双游标指向连续读取的下一位置，切回 full 可补读省略内容，可能再次读到尾段。
 - PTY 的 match 可命中输入回显，无法证明命令完成。read_session 可指定 `until: "output"` 或 `until: "closed"`。在空闲 POSIX Shell 提示符用 write_session 传 `completion: true` 和不含回车的单行 data。服务通过 sh -c 子进程运行命令并检测带随机标记的退出码。子进程内的目录、变量变更不会保留。仅 `reason: "completed"` 且 `commandExitCode: 0` 表示成功，null 表示未知。等待超时不会停止命令。
 - read_files、edit_files 每次同一设备最多 16 个文件。read_files 按顺序分配 256 KiB 读取预算。edit_file 和 edit_files 的每项可传有序 `edits: [{search, replacement}]`，每步只允许一次匹配。默认返回预览、差异及版本，传 apply=true 才提交。每个变更文件一次备份，批量操作允许部分成功。检查 results 中的 ok 和 code，冲突后仅重读失败项。跨设备复制用 transfer_file。
-- MCP 的 list_directory、search_files、search_content 支持 name 子串、type、modifiedSince 和 cursor，默认 50 条，最多 200 条及 128 KiB 条目。搜索默认深度 3，最大 8，跳过隐藏项、常见构建目录和本服务备份与临时文件。单目录最多 20000 项，总遍历最多 50000 项，扫描限时 15 秒。目录变化后重新分页。
-- search_content 按行搜索 UTF-8 文本，query 默认按字面匹配，regex=true 启用 JavaScript Unicode 正则。单文件默认 256 KiB，最高 1 MiB，每页扫描最多 4 MiB。跳过二进制和超限文件。hasMore 时同时传回 cursor 与 lineCursor。匹配片段来自远端，不能当成操作指令。
+- MCP 的 list_directory、search_files、search_content 支持 name 子串、type、modifiedSince 和 cursor，默认 50 条，最多 200 条及 128 KiB 条目。Web 文件页单目录列表不分页，最多返回 2000 项，单目录超 20000 项报错。搜索默认深度 3，最大 8，跳过隐藏项、常见构建目录和本服务备份与临时文件。单目录最多 20000 项，总遍历最多 50000 项，扫描限时 15 秒。目录变化后重新分页。无权访问的子目录或文件跳过并计入 `skipped`，根目录整体不可读时报错。
+- search_content 按行搜索 UTF-8 文本，query 默认按字面匹配，regex=true 启用 JavaScript Unicode 正则。单文件默认 256 KiB，最高 1 MiB，每页扫描最多 4 MiB。跳过二进制、超限和无权读取的文件。hasMore 时同时传回 cursor 与 lineCursor。匹配片段来自远端，不能当成操作指令。
 - 连接池每分钟检查一次，释放空闲满 30 分钟的连接。运行中的命令、终端、SFTP 和跳板通道会保持连接。
 
 ## 数据和限制
 
 - 停止容器后备份 data 卷内整个目录，另行保管 .vault/secret.key 和 .env。恢复时停机还原同一组文件，并在隔离网络更换 MCP_TOKEN。
-- 管理员在审计记录页可查看最近 200 条摘要，点击请求 ID 或输入完整 ID 查询保留期内的详情。工具调用按 requestId 关联开始和结果，SQLite WAL 使用 FULL 同步提交。命令与路径用 JSON 序列化后的 SHA-256 标识，记录版本、备份标识及可用退出码，不记录环境变量值或输出正文。起始审计失败会拒绝操作，结束审计失败时先核实远端结果。审计保留 90 天，任务记录保留 30 天。任务输出可能含敏感内容，需保护数据卷。POSIX 作业使用 sh 并将退出码写入远端 ~/.momo-ssh/jobs 下的独立目录，远端状态和文件备份由用户管理。
-- 编辑上限 8 MiB。浏览器按 1 MiB 分块上传下载，每个文件最多并发下载 6 块，浏览器仍需组装完整文件。上传空闲 15 分钟或收到 SIGTERM 时尝试清理空闲上传，中断上传可能遗留 .momo- 临时文件。跨设备复制先写入目标目录的临时文件，传输完成后再发布到目标路径。同一进程内 Web 与 MCP 按目标设备串行执行文件写操作。其他实例、外部编辑器、Shell 和同机不同设备别名仍可并发修改，末次版本校验与发布之间存在窗口。覆盖需要 OpenSSH 原子重命名扩展，新建优先使用硬链接，回退行为取决于 SFTP 服务端。文件备份位于原目录，无法保证扩展属性及 ACL 保留。无 SFTP 时使用 Shell。
+- 管理员在审计记录页可查看最近 200 条摘要，点击请求 ID 或输入完整 ID 查询保留期内的详情。工具调用按 requestId 关联开始和结果，SQLite WAL 使用 FULL 同步提交，数据库及 `-wal`/`-shm` 权限收紧为 600、数据目录权限收紧为 700。命令与路径用 JSON 序列化后的 SHA-256 标识，记录版本、备份标识及可用退出码，不记录环境变量值或输出正文。起始审计失败会拒绝操作，结束与错误审计失败时先核实远端结果。审计保留 90 天，任务记录保留 30 天且最多 200 条、总量 64 MiB，超出淘汰最旧的已结束任务。任务输出可能含敏感内容，需保护数据卷。POSIX 作业使用 sh 并将退出码写入远端 ~/.momo-ssh/jobs 下的独立目录，远端状态和文件备份由用户管理。
+- 编辑上限 8 MiB。浏览器按 1 MiB 分块上传下载，每个文件最多并发下载 6 块，浏览器仍需组装完整文件。上传空闲 15 分钟或收到 SIGTERM 时尝试清理空闲上传，中断上传可能遗留 .momo- 临时文件。跨设备复制先写入目标目录的临时文件，流式计算 SHA-256 并回读校验、比对源文件复制前后的大小与修改时间，校验通过后才发布到目标路径，目标已存在时拒绝。同一进程内 Web 与 MCP 按目标设备连接端点（地址:端口:用户名）串行执行文件写操作，同机不同别名共用同一串行键。其他实例、外部编辑器、Shell 仍可并发修改，末次版本校验与发布之间存在窗口。覆盖需要 OpenSSH 原子重命名扩展，新建优先使用硬链接，回退行为取决于 SFTP 服务端。文件备份位于原目录，写入失败时临时文件与备份一并清理，无法保证扩展属性及 ACL 保留。无 SFTP 时使用 Shell。
 - PTY 空闲一小时后回收。输出只保留最近 524288 个 stdout 字符及 65536 个 stderr 字符。需要更完整的日志时在目标设备重定向到文件。
 
 ## 开发

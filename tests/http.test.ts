@@ -148,6 +148,44 @@ test("admin and MCP lifecycle", async () => {
       (await post("host", { ...host, username: "different" })).status,
     ).toBe(200);
     expect(await call("get_host", { host: "test" })).toContain("test");
+    // DB 文件权限收紧为 600
+    const { statSync: stat2, readdirSync: readDir2 } = await import("node:fs");
+    for (const name of readDir2(dir))
+      if (name.startsWith("momo.sqlite"))
+        expect(stat2(dir + "/" + name).mode & 0o777).toBe(0o600);
+    // 错误 Host 头在 MCP 入口层拒绝（403），不进令牌与工具层
+    const evilHost = await fetch(origin + "/mcp/" + mcpToken, {
+      method: "POST",
+      headers: {
+        origin,
+        host: "evil.example",
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "list_hosts", arguments: {} },
+      }),
+    });
+    expect(evilHost.status).toBe(403);
+    // 超 4 MiB 但在 16 MiB 内的 write_file 不被 SDK 请求体上限提前拒绝，
+    // 进入工具层。未授权设备在连接前拒绝，错误为结构化 HOST_NOT_AUTHORIZED 而非 413。
+    const bigData = "x".repeat(5 * 1024 * 1024);
+    const bigBody = await call("write_file", {
+      host: "missing",
+      path: "big",
+      data: bigData,
+    });
+    expect(bigBody).not.toContain("Payload Too Large");
+    expect(bigBody).toContain("HOST_NOT_AUTHORIZED");
+    // 参数校验错误带字段名（MCP 路径由 SDK 先行校验，Web 路径由 message() 输出字段路径）
+    const badArg = await call("exec_command", {
+      host: "test",
+      command: 123,
+    });
+    expect(badArg).toContain("command");
     const audit = await (await post("state", {})).text();
     const record = (
       JSON.parse(audit) as { audit: { action: string; requestId: string }[] }

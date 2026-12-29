@@ -628,6 +628,68 @@ test("pinned SSH exec and terminal", async () => {
       await invoke("stat_file", { host: "local", path: "test" });
       await invoke("stat_file", { host: "local", path: "test" });
       expect(sftpCount).toBe(before);
+      // 不可读条目容错：无权限子目录与无权限文件跳过计 skipped，不整体失败
+      mkdirSync(dir + "/configs/lockeddir", { recursive: true });
+      writeFileSync(dir + "/configs/lockeddir/secret", "one=hidden\n");
+      writeFileSync(dir + "/configs/noperm", "one=hidden\n");
+      const { chmodSync } = await import("node:fs");
+      chmodSync(dir + "/configs/lockeddir", 0o000);
+      chmodSync(dir + "/configs/noperm", 0o000);
+      try {
+        const found = await invoke("search_content", {
+          host: "local",
+          path: "configs",
+          query: "one=3",
+          limit: 50,
+        });
+        const page = found as {
+          entries: unknown[];
+          skipped: number;
+        };
+        expect(page.entries.length).toBeGreaterThan(0);
+        expect(page.skipped).toBeGreaterThan(0);
+        const files = await invoke("search_files", {
+          host: "local",
+          path: "configs",
+          name: "a",
+          limit: 50,
+        });
+        const filesPage = files as { entries: unknown[]; skipped: number };
+        expect(filesPage.entries.length).toBeGreaterThan(0);
+        expect(filesPage.skipped).toBeGreaterThan(0);
+        // 根目录整体不可读时仍报错，不静默返回空
+        await expect(
+          invoke("search_files", {
+            host: "local",
+            path: "configs/lockeddir",
+            limit: 50,
+          }),
+        ).rejects.toThrow();
+      } finally {
+        chmodSync(dir + "/configs/lockeddir", 0o755);
+        chmodSync(dir + "/configs/noperm", 0o644);
+      }
+      // 任务保留上限：插入超限行后 pruneJobs 从最旧淘汰
+      const { pruneJobs } = await import("../server/ssh");
+      const ins = store.db.prepare(
+        "insert into jobs(id,actor,t,v) values(?,?,?,?)",
+      );
+      ins.run("a".repeat(64), "", 1, "{}");
+      ins.run("b".repeat(64), "", 2, "x".repeat(100));
+      pruneJobs();
+      const kept = store.db.prepare("select id from jobs").all() as {
+        id: string;
+      }[];
+      // 旧测试行仍在集合内（总数未超 200），此调用只验证不抛且幂等；
+      // 超限淘汰由下方灌入 205 行验证
+      expect(kept.length).toBeGreaterThan(0);
+      for (let i = 0; i < 205; i++)
+        ins.run(String(i).padStart(64, "0"), "", 1000 + i, "{}");
+      pruneJobs();
+      const after = store.db
+        .prepare("select count(*) as n from jobs")
+        .get() as { n: number };
+      expect(after.n).toBeLessThanOrEqual(200);
     } finally {
       f.end();
     }

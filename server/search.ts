@@ -56,7 +56,11 @@ async function directory(f: SFTPWrapper, path: string, signal: AbortSignal) {
       if (rows.length > 20000) throw Error("目录超过 20000 项，请缩小范围");
     }
   } finally {
-    await cb<void>((done) => f.close(handle, done));
+    try {
+      await cb<void>((done) => f.close(handle, done));
+    } catch {
+      // 读取已完成时关闭失败不丢弃结果
+    }
   }
   return rows.sort((a, b) =>
     a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0,
@@ -70,11 +74,37 @@ const ignored = new Set([
   "vendor",
   "__pycache__",
 ]);
-async function* walk(f: SFTPWrapper, p: Options, signal: AbortSignal) {
+// Web 文件页单目录列表：不分页，最多返回 2000 项；超出时由目录总上限 20000 报错收敛。
+export async function listEntries(
+  f: SFTPWrapper,
+  path: string,
+  signal?: AbortSignal,
+) {
+  const timeout = AbortSignal.timeout(15000);
+  const merged = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const rows = await directory(f, path, merged);
+  return rows.slice(0, 2000);
+}
+async function* walk(
+  f: SFTPWrapper,
+  p: Options,
+  signal: AbortSignal,
+  stats: { skipped: number },
+) {
   const queue = [{ path: p.path, level: 0 }];
   let visited = 0;
   for (const dir of queue) {
-    for (const entry of await directory(f, dir.path, signal)) {
+    let entries;
+    try {
+      entries = await directory(f, dir.path, signal);
+    } catch (e) {
+      signal.throwIfAborted();
+      // 根目录不可读时报错；子目录无权访问只跳过该子树，不丢弃整批结果
+      if (dir.level === 0) throw e;
+      stats.skipped++;
+      continue;
+    }
+    for (const entry of entries) {
       signal.throwIfAborted();
       if (++visited > 50000) throw Error("搜索超过 50000 项，请缩小范围");
       const { filename, attrs } = entry;
@@ -180,14 +210,15 @@ async function scan(
     bytes = 0,
     scanned = 0,
     skipped = 0;
+  const stats = { skipped: 0 };
   const page = (cursor?: number, lineCursor = 0) => ({
     entries,
     cursor,
     lineCursor,
     hasMore: cursor !== undefined,
-    skipped,
+    skipped: skipped + stats.skipped,
   });
-  for await (const { entry, path, type } of walk(f, p, signal)) {
+  for await (const { entry, path, type } of walk(f, p, signal, stats)) {
     const current = index++;
     if (current < p.cursor) continue;
     const { size, mtime } = entry.attrs;
@@ -206,7 +237,14 @@ async function scan(
     if (entries.length >= p.limit || scanned + size > 4194304)
       return page(current);
     scanned += size;
-    const data = await readRange(f, path, 0, size);
+    let data;
+    try {
+      data = await readRange(f, path, 0, size);
+    } catch {
+      signal.throwIfAborted();
+      skipped++;
+      continue;
+    }
     signal.throwIfAborted();
     if (data.size !== size || data.bytes.includes(0)) {
       skipped++;

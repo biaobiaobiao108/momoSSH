@@ -518,6 +518,7 @@ export async function start(
             s.last,
             JSON.stringify({ ...read(s), tracked }),
           );
+          pruneJobs();
           sessions.delete(s.id);
         } catch {
           console.error("任务结果落盘失败", s.id);
@@ -566,6 +567,26 @@ const jobById = db.prepare(
 const jobUpdate = db.prepare("update jobs set v=? where id=?");
 const jobPrune = db.prepare("delete from jobs where t<?");
 const auditPrune = db.prepare("delete from audit where t<?");
+const jobStats = db.prepare(
+  "select count(*) as n, coalesce(sum(length(v)),0) as bytes from jobs",
+);
+const jobOldestIds = db.prepare("select id from jobs order by t asc limit 20");
+const jobDelete = db.prepare("delete from jobs where id=?");
+// 任务落盘保留上限：最多 200 条、v 列总量 64 MiB，超出从最旧的非运行任务开始淘汰。
+// 全部为运行任务时不淘汰，任务结束落盘后下次触发再收敛。
+export function pruneJobs() {
+  const running = new Set(
+    [...sessions.values()].filter((s) => s.kind === "job").map((s) => s.id),
+  );
+  for (;;) {
+    const { n, bytes } = jobStats.get() as { n: number; bytes: number };
+    if (n <= 200 && bytes <= 64 * 1024 * 1024) return;
+    const rows = jobOldestIds.all() as { id: string }[];
+    const victim = rows.find((r) => !running.has(r.id));
+    if (!victim) return;
+    jobDelete.run(victim.id);
+  }
+}
 export async function recover(actor: string, id: string) {
   const row = jobById.get(id, actor) as { v: string } | null;
   if (!row) throw Error("任务不存在");
@@ -618,6 +639,11 @@ setInterval(() => {
     }
   jobPrune.run(Date.now() - 30 * 86400000);
   auditPrune.run(Date.now() - 90 * 86400000);
+  try {
+    pruneJobs();
+  } catch {
+    console.error("任务保留上限清理失败");
+  }
 }, 60000).unref();
 export async function files(actor: string, id: string) {
   const host = target(id);
@@ -715,21 +741,24 @@ export async function write(
   if (data.length > 8388608) throw Error("编辑结果超过 8 MiB");
   let backup: string | undefined,
     mode = 0o600,
-    owner: import("ssh2").Stats | undefined;
+    owner: import("ssh2").Stats | undefined,
+    beforeData: Buffer | undefined;
   const tmp = path + ".momo-" + token();
   if (version) {
     const attrs = await cb<import("ssh2").Stats>((done) => f.lstat(path, done));
     if (!attrs.isFile()) throw Error("仅允许替换普通文件");
-    const before = await get(f, path);
-    if (hash(before) !== version) throw Error("文件版本冲突");
+    beforeData = await get(f, path);
+    if (hash(beforeData) !== version) throw Error("文件版本冲突");
     owner = attrs;
     mode = attrs.mode & 0o777;
     backup = tmp + ".bak";
-    await cb<void>((done) =>
-      f.writeFile(backup!, before, { flag: "wx", mode: 0o600 }, done),
-    );
   }
   try {
+    if (backup) {
+      await cb<void>((done) =>
+        f.writeFile(backup, beforeData!, { flag: "wx", mode: 0o600 }, done),
+      );
+    }
     await cb<void>((done) =>
       f.writeFile(tmp, data, { flag: "wx", mode }, done),
     );
@@ -747,14 +776,19 @@ export async function write(
       await publish(f, tmp, path);
     }
   } catch (e) {
-    try {
-      await cb<void>((done) => f.unlink(tmp, done));
-    } catch (cleanup) {
-      if ((cleanup as { code?: number }).code !== 2)
-        throw new AggregateError([e, cleanup], "写入失败，临时文件清理失败", {
-          cause: cleanup,
-        });
+    const cleanups: unknown[] = [];
+    for (const target of [tmp, backup]) {
+      if (!target) continue;
+      try {
+        await cb<void>((done) => f.unlink(target, done));
+      } catch (cleanup) {
+        if ((cleanup as { code?: number }).code !== 2) cleanups.push(cleanup);
+      }
     }
+    if (cleanups.length)
+      throw new AggregateError([e, ...cleanups], "写入失败，临时文件清理失败", {
+        cause: e,
+      });
     throw e;
   }
   return { version: hash(data), backup };

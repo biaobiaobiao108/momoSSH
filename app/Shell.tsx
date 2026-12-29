@@ -23,14 +23,17 @@ export function Shell({
   const send = useRef<(s: string) => void>(() => {});
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    const css = getComputedStyle(document.documentElement);
+    const token = (name: string, fallback: string) =>
+      css.getPropertyValue(name).trim() || fallback;
     const t = new Terminal({
       cursorBlink: true,
       fontSize: 14,
       fontFamily: "ui-monospace,monospace",
       theme: {
-        background: "#11161d",
+        background: token("--term-bg", "#11161d"),
         foreground: "#dae4eb",
-        cursor: "#5ee2c1",
+        cursor: token("--term-cursor", "#5ee2c1"),
       },
     });
     const fit = new FitAddon();
