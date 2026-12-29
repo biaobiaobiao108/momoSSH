@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      - name: 安装依赖
+        run: bun install --frozen-lockfile
+      - name: 类型检查、Lint、格式
+        run: bun run check
+      - name: 测试（启用 SFTP）
+        run: bun test
+        env:
+          SFTP_SERVER: /usr/lib/openssh/sftp-server
+      - name: 构建
+        run: bun run build
+      - name: 冒烟
+        env:
+          DATA_DIR: /tmp/momo-ci/data
+          KEY_FILE: /tmp/momo-ci/key
+          PORT: "3000"
+          PUBLIC_URL: http://localhost:3000
+          ADMIN_PASSWORD: ci-only-password-0000000000
+        run: |
+          mkdir -p /tmp/momo-ci/data
+          openssl rand -hex 32 > /tmp/momo-ci/key
+          bun server/index.ts > /tmp/momo-ci/log 2>&1 &
+          pid=$!
+          trap 'kill $pid' EXIT
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:3000/ > /dev/null && break || sleep 1
+          done
+          curl -fsSI http://localhost:3000/ | grep -qi 'content-security-policy'
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://localhost:3000' -H 'Content-Type: application/json' -d '{}' http://localhost:3000/state)
+          test "$code" = "401"

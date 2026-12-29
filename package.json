@@ -4,8 +4,12 @@
   "type": "module",
   "scripts": {
     "dev": "bun run build && bun --watch server/index.ts",
-    "build": "bun build app/index.html --outdir dist --minify --external '/*' && cp app/public/* dist/",
-    "check": "bun check && bun lint server app tests"
+    "build": "rm -rf dist && bun build app/index.html --outdir dist --minify --external '/*' && cp app/public/* dist/",
+    "typecheck": "bun check --no-script",
+    "lint": "bun lint --no-script server app tests",
+    "fmt": "bun fmt --no-script server app tests",
+    "check": "bun run typecheck && bun run lint && bun fmt --check --no-script server app tests",
+    "test": "bun test"
   },
   "dependencies": {
     "@codemirror/lang-json": "^6.0.2",

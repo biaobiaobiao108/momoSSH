@@ -1,0 +1,6 @@
+[fmt]
+printWidth = 80
+semi = true
+
+[lint]
+typeAware = true

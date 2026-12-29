@@ -6,3 +6,4 @@ secret*
 !package.json
 .git
 .vault
+.github

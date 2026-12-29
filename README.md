@@ -81,4 +81,4 @@ url = "https://ssh.example.com/mcp/<TOKEN>"
 
 ## 开发
 
-Bun 1.5.0。设置 ADMIN_PASSWORD、KEY_FILE 和 PUBLIC_URL 后运行 bun install --frozen-lockfile 与 bun run dev。开发默认地址 http://localhost:3000 。前端改动后运行 bun run build。运行 bun run check 和 bun test，设置 SFTP_SERVER 为本机 OpenSSH sftp-server 的绝对路径可启用 SFTP 集成用例。
+Bun 1.5.0。设置 ADMIN_PASSWORD、KEY_FILE 和 PUBLIC_URL 后运行 bun install --frozen-lockfile 与 bun run dev。开发默认地址 http://localhost:3000 。前端改动后运行 bun run build。质量门禁为 Bun 原生能力：`bun run typecheck`（类型检查）、`bun run lint`（含类型感知规则）、`bun run fmt`（格式化）与 `bun run check`（三项全跑，含格式检查）。配置见 `bunfig.toml` 与 `tsconfig.json`。运行 bun test，设置 SFTP_SERVER 为本机 OpenSSH sftp-server 的绝对路径可启用 SFTP 集成用例。Base64 与分组已用手写实现，不依赖 `Uint8Array.toBase64/fromBase64` 与 `Object.groupBy` 新 API。

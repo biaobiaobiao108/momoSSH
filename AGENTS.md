@@ -15,7 +15,7 @@ MoMo SSH 使用 Bun 运行 React 工作台和远程 MCP 服务。两个入口共
 - `bun install --frozen-lockfile` 按锁文件安装依赖。
 - `bun run dev` 构建一次前端，随后监听服务端代码变更。
 - `bun run build` 在修改界面后重新构建前端。
-- `bun run check` 执行 TypeScript 严格类型检查和 Bun Lint。
+- `bun run check` 串行执行 Bun 原生类型检查（`bun run typecheck`）、Lint（`bun run lint`，含类型感知规则）和格式检查；`bun run fmt` 格式化。配置在 `bunfig.toml` 与 `tsconfig.json`。
 - `bun test` 运行集成测试。
 
 ## 代码规范
