@@ -186,10 +186,34 @@ test("admin and MCP lifecycle", async () => {
       command: 123,
     });
     expect(badArg).toContain("command");
-    const audit = await (await post("state", {})).text();
-    const record = (
-      JSON.parse(audit) as { audit: { action: string; requestId: string }[] }
-    ).audit.find((r) => r.action === "exec_batch")!;
+    const stateText = await (await post("state", {})).text();
+    expect(stateText).not.toContain("exec_batch");
+    const auditPage = JSON.parse(
+      await (await post("audit", { limit: 2 })).text(),
+    ) as {
+      entries: { action: string; requestId: string; rowid: number }[];
+      cursor: number | null;
+      hasMore: boolean;
+      filters: Record<string, string[]>;
+    };
+    expect(auditPage.entries).toHaveLength(2);
+    expect(auditPage.hasMore).toBe(true);
+    expect(auditPage.cursor).toBe(auditPage.entries[1]!.rowid);
+    expect(auditPage.filters.host).toContain("test");
+    const audit = JSON.stringify(auditPage);
+    // 找 exec_batch 记录：从更大页里取
+    const bigPage = JSON.parse(
+      await (await post("audit", { limit: 200 })).text(),
+    ) as { entries: { action: string; requestId: string }[] };
+    const record = bigPage.entries.find((r) => r.action === "exec_batch")!;
+    // rowid 游标续页不重复首屏条目
+    const nextPage = JSON.parse(
+      await (
+        await post("audit", { limit: 5, cursor: auditPage.cursor ?? undefined })
+      ).text(),
+    ) as { entries: { rowid: number }[] };
+    const firstIds = new Set(auditPage.entries.map((r) => r.rowid));
+    expect(nextPage.entries.some((r) => firstIds.has(r.rowid))).toBe(false);
     const detail = await (
       await post("audit", { requestId: record.requestId })
     ).text();

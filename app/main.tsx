@@ -829,7 +829,7 @@ function App() {
           {page === "文件" && !target && <section>请在工具栏选择设备</section>}
         </div>
         {page === "后台任务" && <Jobs host={host} />}
-        {page === "审计记录" && <Audit rows={state.audit} />}
+        {page === "审计记录" && <Audit />}
         {page === "凭据" && (
           <section>
             {state.keys.map((k) => (

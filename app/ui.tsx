@@ -24,6 +24,9 @@ export function Modal({
   drawer?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  // 点击 backdrop 关闭必须同时满足 mousedown 与 mouseup 都落在 dialog 本身上，
+  // 否则在内容上按住拖出（选中文本）再松开会被当成点 backdrop 而误关。
+  const downOnBackdrop = useRef(false);
   useEffect(() => {
     const d = ref.current!;
     d.showModal();
@@ -38,8 +41,12 @@ export function Modal({
         e.preventDefault();
         close();
       }}
+      onMouseDown={(e) => {
+        downOnBackdrop.current = e.target === ref.current;
+      }}
       onClick={(e) => {
-        if (e.target === ref.current) close();
+        if (e.target === ref.current && downOnBackdrop.current) close();
+        downOnBackdrop.current = false;
       }}
     >
       <div>

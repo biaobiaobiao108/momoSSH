@@ -718,13 +718,39 @@ section > header,
   background: var(--wash) !important;
   color: var(--muted);
 }
+.audit-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.audit-bar select,
+.audit-bar button {
+  height: 36px;
+}
+.audit-pager {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.audit-pager button {
+  height: 36px;
+}
 .audit-search {
   display: flex;
   gap: 8px;
   align-items: center;
+  height: 36px;
 }
 .audit-search input {
   width: 16ch;
+  height: 36px;
+}
+.audit-search button {
+  height: 36px;
 }
 table {
   width: 100%;

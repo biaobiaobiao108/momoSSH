@@ -15,14 +15,15 @@ export type Host = {
 export type State = {
   hosts: Host[];
   keys: string[];
-  audit: {
-    t: number;
-    actor: string;
-    host: string;
-    action: string;
-    result: string;
-    requestId: string | null;
-  }[];
+};
+export type AuditRow = {
+  rowid: number;
+  t: number;
+  actor: string;
+  host: string;
+  action: string;
+  result: string;
+  requestId: string | null;
 };
 export type Job = Tab & { state: string; exitCode: number | null };
 export type Prefs = {

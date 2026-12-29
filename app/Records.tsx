@@ -1,7 +1,18 @@
 import { useEffect, useState, useRef } from "react";
-import { api, type State, type Job } from "./api";
+import { api, type AuditRow, type Job } from "./api";
 import { ask, copy, Modal } from "./ui";
-export function Audit({ rows }: { rows: State["audit"] }) {
+type AuditPage = {
+  entries: AuditRow[];
+  cursor: number | null;
+  hasMore: boolean;
+  filters: Record<string, string[]>;
+};
+export function Audit() {
+  const [rows, setRows] = useState<AuditRow[]>([]);
+  const [cursor, setCursor] = useState<number | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [options, setOptions] = useState<Record<string, string[]>>({});
+  const [loading, setLoading] = useState(false);
   const [filter, set] = useState<Record<string, string>>({});
   const query = useRef<HTMLInputElement>(null);
   const [report, setReport] = useState<string>();
@@ -11,17 +22,38 @@ export function Audit({ rows }: { rows: State["audit"] }) {
       records.length ? JSON.stringify(records, null, 2) : "未找到该请求",
     );
   }
+  async function load(nextCursor?: number | null, append = false) {
+    setLoading(true);
+    try {
+      const r = await api<AuditPage>("audit", {
+        ...(nextCursor ? { cursor: nextCursor } : {}),
+        limit: 50,
+      });
+      setRows((old) => (append ? [...old, ...r.entries] : r.entries));
+      setCursor(r.cursor);
+      setHasMore(r.hasMore);
+      setOptions(r.filters);
+    } finally {
+      setLoading(false);
+    }
+  }
+  useEffect(() => {
+    void load();
+  }, []);
   const cols = ["actor", "host", "action", "result"] as const;
+  const visible = rows.filter((r) =>
+    cols.every((k) => !filter[k] || filter[k] === r[k]),
+  );
   return (
     <section>
-      <header>
+      <header className="audit-bar">
         {cols.map((k, i) => (
           <select
             key={k}
             onChange={(e) => set({ ...filter, [k]: e.target.value })}
           >
             <option value="">{["客户端", "设备", "操作", "结果"][i]}</option>
-            {[...new Set(rows.map((r) => r[k]))].filter(Boolean).map((v) => (
+            {(options[k] ?? []).map((v) => (
               <option key={v}>{v}</option>
             ))}
           </select>
@@ -39,8 +71,11 @@ export function Audit({ rows }: { rows: State["audit"] }) {
             placeholder="请求 ID"
             required
           />
-          <button>查询</button>
+          <button type="submit">查询</button>
         </form>
+        <button disabled={loading} onClick={() => void load()}>
+          刷新
+        </button>
       </header>
       {report && (
         <Modal title="审计详情" close={() => setReport(undefined)}>
@@ -57,28 +92,45 @@ export function Audit({ rows }: { rows: State["audit"] }) {
           </tr>
         </thead>
         <tbody>
-          {rows
-            .filter((r) => cols.every((k) => !filter[k] || filter[k] === r[k]))
-            .map((r, i) => (
-              <tr key={i}>
-                <td>{new Date(r.t).toLocaleString()}</td>
-                {cols.map((k) => (
-                  <td key={k}>{r[k]}</td>
-                ))}
-                <td>
-                  {r.requestId && (
-                    <button
-                      title={r.requestId}
-                      onClick={() => inspect(r.requestId!)}
-                    >
-                      {r.requestId.slice(0, 8)}
-                    </button>
-                  )}
-                </td>
-              </tr>
-            ))}
+          {visible.map((r) => (
+            <tr key={r.rowid}>
+              <td>{new Date(r.t).toLocaleString()}</td>
+              {cols.map((k) => (
+                <td key={k}>{r[k]}</td>
+              ))}
+              <td>
+                {r.requestId && (
+                  <button
+                    title={r.requestId}
+                    onClick={() => inspect(r.requestId!)}
+                  >
+                    {r.requestId.slice(0, 8)}
+                  </button>
+                )}
+              </td>
+            </tr>
+          ))}
+          {!visible.length && (
+            <tr>
+              <td colSpan={6}>暂无记录</td>
+            </tr>
+          )}
         </tbody>
       </table>
+      <footer className="audit-pager">
+        <span>
+          已加载 {rows.length} 条
+          {Object.values(filter).some(Boolean)
+            ? "，筛选后 " + visible.length + " 条"
+            : ""}
+        </span>
+        <button
+          disabled={!hasMore || loading}
+          onClick={() => void load(cursor ?? undefined, true)}
+        >
+          {hasMore ? "加载更多" : "已到最早记录"}
+        </button>
+      </footer>
     </section>
   );
 }

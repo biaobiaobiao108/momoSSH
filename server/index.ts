@@ -89,8 +89,25 @@ db.run("create index if not exists audit_request on audit(requestId)");
 const auditRequest = db.prepare(
   "select * from audit where requestId=? order by rowid",
 );
-const auditRecent = db.prepare(
-  "select t,actor,host,action,result,requestId from audit order by rowid desc limit 200",
+// rowid 游标分页：新记录插入不影响已翻页面的位置，游标传上一页最后一行的 rowid。
+const auditPage = db.prepare(
+  "select rowid,t,actor,host,action,result,requestId from audit where rowid<? order by rowid desc limit ?",
+);
+// 筛选选项按固定列名预编译（列名来自代码常量，非外部输入）
+const auditFilterCols = ["actor", "host", "action", "result"] as const;
+const auditFilterStmts = Object.fromEntries(
+  auditFilterCols.map((col) => [
+    col,
+    db.prepare(
+      'select distinct "' +
+        col +
+        '" as v from audit where "' +
+        col +
+        '" is not null and "' +
+        col +
+        "\"<>'' order by v",
+    ),
+  ]),
 );
 const app = Bun.serve<{ id: string; login: string }>({
   port: Number(process.env.PORT || 3000),
@@ -201,19 +218,48 @@ const app = Bun.serve<{ id: string; login: string }>({
         return reply({}, 200, cookie(""));
       }
       if (op === "audit") {
-        const requestId = z.uuid().parse(p.requestId);
-        return reply(
-          (auditRequest.all(requestId) as { detail: string }[]).map((row) => ({
-            ...row,
-            detail: JSON.parse(row.detail) as unknown,
-          })),
-        );
+        if (typeof p.requestId === "string" && p.requestId) {
+          const requestId = z.uuid().parse(p.requestId);
+          return reply(
+            (auditRequest.all(requestId) as { detail: string }[]).map(
+              (row) => ({
+                ...row,
+                detail: JSON.parse(row.detail) as unknown,
+              }),
+            ),
+          );
+        }
+        const cursor = z.number().int().positive().optional().parse(p.cursor);
+        const limit = z
+          .number()
+          .int()
+          .min(1)
+          .max(200)
+          .default(50)
+          .parse(p.limit);
+        const rows = auditPage.all(
+          cursor ?? Number.MAX_SAFE_INTEGER,
+          limit + 1,
+        ) as Record<string, unknown>[];
+        const hasMore = rows.length > limit;
+        const entries = hasMore ? rows.slice(0, limit) : rows;
+        return reply({
+          entries,
+          total: null,
+          cursor: hasMore ? (entries[entries.length - 1]?.rowid ?? null) : null,
+          hasMore,
+          filters: Object.fromEntries(
+            auditFilterCols.map((col) => [
+              col,
+              (auditFilterStmts[col]!.all() as { v: string }[]).map((r) => r.v),
+            ]),
+          ),
+        });
       }
       if (op === "state") {
         return reply({
           hosts: hosts(),
           keys: keys(),
-          audit: auditRecent.all(),
         });
       }
       if (op === "probe") {
