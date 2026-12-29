@@ -16,6 +16,8 @@ writeFileSync(process.env.KEY_FILE, randomBytes(32).toString("hex"));
 const store = await import("../server/store");
 const { connect, start, reset, sessions, read } = await import("../server/ssh");
 let sftpCount = 0;
+const ptyExecs: string[] = [];
+let pwshAvailable = true;
 const ssh = new Server(
   { hostKeys: [utils.generateKeyPairSync("rsa", { bits: 2048 }).private] },
   (c) => {
@@ -27,6 +29,7 @@ const ssh = new Server(
       )
       .on("ready", () =>
         c.on("session", (accept) => {
+          let chPty = false;
           accept()
             .on("subsystem", (accept) => {
               sftpCount++;
@@ -37,7 +40,36 @@ const ssh = new Server(
               ch.once("close", () => child.kill());
             })
             .on("exec", (accept, _reject, info) => {
+              if (
+                info.command.startsWith("pwsh ") ||
+                info.command.startsWith("powershell ")
+              ) {
+                const stream = accept();
+                if (chPty) ptyExecs.push(info.command);
+                if (info.command.includes("-Command exit")) {
+                  const missingPwsh =
+                    !pwshAvailable && info.command.startsWith("pwsh ");
+                  setTimeout(() => {
+                    stream.exit(missingPwsh ? 1 : 0);
+                    stream.end();
+                  }, 10);
+                  return;
+                }
+                if (!pwshAvailable && info.command.startsWith("pwsh ")) {
+                  stream.exit(1);
+                  stream.end();
+                  return;
+                }
+                stream.write("PS>\r\n");
+                stream.on("data", (b: Buffer) => stream.write(b));
+                stream.on("end", () => {
+                  stream.exit(0);
+                  stream.end();
+                });
+                return;
+              }
               const stream = accept();
+              if (chPty) ptyExecs.push(info.command);
               if (info.command === "wait") return;
               if (info.command === "long")
                 stream.write("中".repeat(4095) + "🌍end");
@@ -49,7 +81,10 @@ const ssh = new Server(
               stream.exit(3);
               stream.end();
             })
-            .on("pty", (accept) => accept())
+            .on("pty", (accept) => {
+              chPty = true;
+              accept();
+            })
             .on("shell", (accept) => {
               const stream = accept();
               stream.on("data", (b: Buffer) => {
@@ -142,6 +177,21 @@ test("pinned SSH exec and terminal", async () => {
   expect((await (await import("../server/ssh")).snapshot(s)).screen).toContain(
     "echo",
   );
+  // Windows 设备交互会话优先 pwsh：探测通过后以 PTY exec 开 pwsh -NoLogo
+  ptyExecs.length = 0;
+  pwshAvailable = true;
+  store.put("host", { ...h, id: "winpc", os: "Windows" });
+  const winId = (await start("", "winpc", "session", "", 0)).id;
+  expect(ptyExecs).toEqual(["pwsh -NoLogo"]);
+  sessions.get(winId)!.ch.destroy();
+  // pwsh 不可用时回退 powershell
+  ptyExecs.length = 0;
+  pwshAvailable = false;
+  const winId2 = (await start("", "winpc", "session", "", 0)).id;
+  expect(ptyExecs).toEqual(["powershell -NoLogo"]);
+  sessions.get(winId2)!.ch.destroy();
+  store.remove("host", "winpc");
+  pwshAvailable = true;
   const { invoke, mcp } = await import("../server/tools");
   const actor = "mcp";
   const handler = mcp();
