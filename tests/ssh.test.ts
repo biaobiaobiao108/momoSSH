@@ -254,6 +254,12 @@ test("pinned SSH exec and terminal", async () => {
   expect(inner.indexOf("$rc=$LASTEXITCODE")).toBeLessThan(
     inner.indexOf("-not $ok"),
   );
+  // 非零原生码优先；原生 0 不得盖过已置假的 $ok（后续 Write-Error 须归一 1）
+  expect(inner).toContain("$rc -ne 0");
+  expect(inner.indexOf("$rc -ne 0")).toBeLessThan(inner.indexOf("-not $ok"));
+  expect(inner.lastIndexOf("exit $rc")).toBeGreaterThan(
+    inner.indexOf("-not $ok"),
+  );
   const outer = Buffer.from(
     /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(rawWrappedCommands[0]!)![1]!,
     "base64",

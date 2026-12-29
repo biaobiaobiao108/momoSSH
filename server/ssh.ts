@@ -466,29 +466,30 @@ export async function winShell(
 // 非交互 Windows 命令经父子两层执行。父层只跑命令转发：经 stdin 收用户命令落临时文件，
 // 用 Start-Process 拉起同名 Shell 子进程并重定向双流，结果读出后写回真实流、透传子进程
 // 退出码。用户命令走 stdin 不进命令行，EncodedCommand 内容不随命令增长，避开 cmd.exe
-// 8191 字符上限（双层全嵌套 EncodedCommand 实测 9528 必超限）。
-// 子层以 [scriptblock]::Create(stdin) 执行：错误重定向父层给定的临时文件（exit 后内容仍在，
-// 父层补回 stderr），Write-Host(6>) 同理收为主层 stdout 尾部。$? 与 $LASTEXITCODE 在
-// 同一 try 内紧跟调用保存；原生命令退出码优先，其次错误非空或 $? 假归一 1。
-// 子进程 stderr 偶发 CLIXML 头尾（PC pwsh 7.7.1 实测），父层先按 "#< CLIXML" 头与
-// 最后一个 "<Objs " 标记剥离再拼接错误文件。父层须设 ProgressPreference 静默：
-// Remove-Item 等的进展记录会被宿主在进程退出时 CLIXML 成帧并吞掉同流先写内容
-// （实测约三至四成概率触发，标记行可证整段被包装），设为 SilentlyContinue 后消除。
-// 两层都不向用户命令注入管道；流内顺序在 exit 路径上变为 stdout 先、回放 stderr 后，
-// 这是双流物理分离的固有限制。-OutputEncoding 不是启动参数，带上会以 64 退出。
-const winChildScript =
+// 8191 字符上限。子层以 [scriptblock]::Create(stdin) 执行：错误重定向父层给定的临时文件
+// （exit 后内容仍在，父层补回 stderr），Write-Host(6>) 同理收为主层 stdout 尾部。
+// $? 与 $LASTEXITCODE 在同一 try 内紧跟调用保存。退出码规则：非零原生码优先；原生码
+// 为 0 但期间写过错误或 $? 为假则归一 1（原生成功不覆盖后续 Write-Error）；原生 0 保持 0。
+// 子进程 stderr 偶发 CLIXML 头尾，父层先按 "#< CLIXML" 头与最后一个 "<Objs " 标记剥离
+// 再拼接错误文件。父层须设 ProgressPreference 静默：Remove-Item 等进展记录会被宿主在
+// 退出时成帧并吞掉同流先写内容，设为 SilentlyContinue 后消除。
+// 实时日志未采用的实测依据（pwsh 7.7.1）：单层 -OutputFormat Text 能实时透传 stdout，
+// 但用户 exit 时错误/Host 文件无人回放，且结尾错误写出在 5.1 上被宿主丢失；父层异步泵
+// 与轮询泵则超 8191 上限或时序不可靠。两层方案代价是输出缓冲到命令结束，exit 路径上
+// 流内顺序为 stdout 先、回放的 stderr 后。-OutputEncoding 不是启动参数，带上会以 64 退出。
+const winInnerHead =
   "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$ErrorView='ConciseView';$ProgressPreference='SilentlyContinue';$global:LASTEXITCODE=$null\n" +
   "$ef=$env:ME;if(-not $ef){$ef=[IO.Path]::GetTempFileName()}\n" +
   "$hf=$env:MH;if(-not $hf){$hf=[IO.Path]::GetTempFileName()}\n" +
   "$m=[IO.MemoryStream]::new();[Console]::OpenStandardInput().CopyTo($m);$t=[Text.Encoding]::UTF8.GetString($m.ToArray())\n" +
   "$ok=$true;$rc=$null\n" +
   "try{$s=[scriptblock]::Create($t);& $s 2>$ef 6>$hf;$ok=$?;$rc=$LASTEXITCODE}catch{$ok=$false;$rc=$LASTEXITCODE;$_|Out-String|Add-Content $ef -Encoding utf8}\n" +
-  "if((Get-Item $ef).Length-gt 0){$ok=$false}\n" +
-  "if($null-ne $rc){exit $rc}if(-not $ok){exit 1}";
+  "$he=(Get-Item $ef).Length-gt 0;if($he){$ok=$false}\n";
+const winExitRule =
+  "if($null-ne $rc -and $rc -ne 0){exit $rc}if(-not $ok){exit 1}if($null-ne $rc){exit $rc}";
 export function wrapWindowsCommand(shell: string, command: string) {
-  const childEncoded = Buffer.from(winChildScript, "utf16le").toString(
-    "base64",
-  );
+  const enc = (s: string) => Buffer.from(s, "utf16le").toString("base64");
+  const childEncoded = enc(winInnerHead + winExitRule);
   const outer =
     "$ErrorActionPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue'\n" +
     "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n" +
@@ -504,9 +505,8 @@ export function wrapWindowsCommand(shell: string, command: string) {
     "$e+=[IO.File]::ReadAllText($c,[Text.Encoding]::UTF8);$o+=[IO.File]::ReadAllText($d,[Text.Encoding]::UTF8)\n" +
     "Remove-Item $a,$b,$c,$d,$f -Force -ErrorAction SilentlyContinue\n" +
     "if($o){[Console]::Out.Write($o)}if($e){[Console]::Error.Write($e)}exit ([int]$p.ExitCode)";
-  const encoded = Buffer.from(outer, "utf16le").toString("base64");
   return {
-    command: shell + " -NoLogo -NonInteractive -EncodedCommand " + encoded,
+    command: shell + " -NoLogo -NonInteractive -EncodedCommand " + enc(outer),
     stdin: command,
   };
 }
