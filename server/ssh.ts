@@ -22,6 +22,10 @@ async function channel<T extends ClientChannel | SFTPWrapper>(
   };
   try {
     const ch = await cb<T>(open);
+    if (usage.get(client) !== entry || !pool.has(entry.key)) {
+      ch.end();
+      throw Error("连接已关闭");
+    }
     ch.once("close", release);
     return ch;
   } catch (e) {
@@ -39,9 +43,19 @@ export function reapIdle(now = Date.now()) {
       client.end();
     }
 }
-export function reset(actor = "") {
+export function reset(ids?: Set<string>) {
+  if (ids) {
+    for (const id of ids)
+      for (const h of hosts()) if (h.jump === id) ids.add(h.id);
+  }
+  const matches = (k: string) => !ids || ids.has(k.slice(k.indexOf(":") + 1));
+  for (const [k, pending] of sftpPending)
+    if (matches(k)) {
+      pending.entry.closed = true;
+      sftpPending.delete(k);
+    }
   for (const [k, p] of pool)
-    if (k.startsWith(actor)) {
+    if (matches(k)) {
       pool.delete(k);
       void p.then(
         (c) => {
@@ -52,7 +66,7 @@ export function reset(actor = "") {
       );
     }
   for (const [k, e] of sftpPool)
-    if (k.startsWith(actor)) {
+    if (matches(k)) {
       sftpPool.delete(k);
       e.closed = true;
       try {
@@ -62,7 +76,7 @@ export function reset(actor = "") {
       }
     }
   for (const s of sessions.values())
-    if (!actor || s.actor === actor) {
+    if (!ids || ids.has(s.host)) {
       s.ch.destroy();
       s.screen?.dispose();
       sessions.delete(s.id);
@@ -76,12 +90,23 @@ export function cb<T>(
     fn((e, v) => (e ? reject(e) : resolve(v))),
   );
 }
-export function connect(
+export function checkJumps(h: Host) {
+  const seen = new Set([h.id]);
+  while (h.jump) {
+    if (seen.has(h.jump)) throw Error("跳板循环");
+    seen.add(h.jump);
+    const next = hosts().find((x) => x.id === h.jump);
+    if (!next) throw Error("跳板不存在");
+    h = next;
+  }
+}
+export async function connect(
   actor: string,
   h: Host,
   probe?: (fp: string) => void,
   seen: string[] = [],
 ): Promise<Client> {
+  if (!seen.length) checkJumps(h);
   if (seen.includes(h.id)) throw Error("跳板循环");
   const k = actor + ":" + h.id;
   const existing = pool.get(k);
@@ -341,6 +366,7 @@ function bufIncludesFrom(s: Session, fromTotal: number, match: string) {
     text = s.outBuf.parts[i]! + text;
   return text.slice(text.length - need).includes(match);
 }
+const opening = new Map<string, number>();
 export async function start(
   actor: string,
   host: string,
@@ -351,26 +377,38 @@ export async function start(
   limit = 16384,
 ) {
   const device = target(actor, host);
+  const count = opening.get(actor) ?? 0;
   if (
-    [...sessions.values()].filter(
-      (s) => s.actor === actor && s.state === "running",
-    ).length >= 32
+    count +
+      [...sessions.values()].filter(
+        (s) => s.actor === actor && s.state === "running",
+      ).length >=
+    32
   )
     throw Error("会话数量已达上限");
-  const c = await connect(actor, device);
+  opening.set(actor, count + 1);
   const id = token();
   const tracked = kind === "job" && !/windows|powershell/i.test(device.os);
-  if (tracked) {
-    const script = command.replaceAll("'", "'\\''");
-    command = `umask 077; d="$HOME/.momo-ssh/jobs/${id}"; mkdir -p "$d" || exit 125; (sh -c '${script}'); rc=$?; printf '%s' "$rc" > "$d/status"; exit "$rc"`;
+  let ch: ClientChannel;
+  try {
+    const c = await connect(actor, device);
+
+    if (tracked) {
+      const script = command.replaceAll("'", "'\\''");
+      command = `umask 077; d="$HOME/.momo-ssh/jobs/${id}"; mkdir -p "$d" || exit 125; (sh -c '${script}'); rc=$?; printf '%s' "$rc" > "$d/status"; exit "$rc"`;
+    }
+    target(actor, host);
+    signal?.throwIfAborted();
+    ch = await channel<ClientChannel>(c, (done) =>
+      kind === "session"
+        ? c.shell({ term: "xterm-256color", cols: 100, rows: 30 }, done)
+        : c.exec(command, done),
+    );
+  } finally {
+    const remaining = opening.get(actor)! - 1;
+    if (remaining) opening.set(actor, remaining);
+    else opening.delete(actor);
   }
-  target(actor, host);
-  signal?.throwIfAborted();
-  const ch = await channel<ClientChannel>(c, (done) =>
-    kind === "session"
-      ? c.shell({ term: "xterm-256color", cols: 100, rows: 30 }, done)
-      : c.exec(command, done),
-  );
   const s: Session = {
     id,
     actor,
@@ -557,6 +595,10 @@ export async function files(actor: string, id: string) {
     const c = await connect(actor, host);
     target(actor, id);
     const wrapper = await channel<SFTPWrapper>(c, (done) => c.sftp(done));
+    if (entry.closed) {
+      wrapper.end();
+      throw Error("连接已关闭");
+    }
     entry.wrapper = wrapper;
     sftpPool.set(key, entry);
     const drop = () => {
@@ -589,9 +631,9 @@ const sftpPending = new Map<
   string,
   { promise: Promise<SFTPWrapper>; entry: SftpEntry }
 >();
-export function releaseFiles(actor: string, id: string) {
+export function releaseFiles(actor: string, id: string, wrapper: SFTPWrapper) {
   const entry = sftpPool.get(actor + ":" + id);
-  if (!entry) return;
+  if (entry?.wrapper !== wrapper) return;
   entry.refs = Math.max(0, entry.refs - 1);
   entry.last = Date.now();
 }
@@ -648,25 +690,7 @@ export async function write(
       if (hash(await get(f, path)) !== version) throw Error("文件版本冲突");
       await cb<void>((done) => f.ext_openssh_rename(tmp, path, done));
     } else {
-      let linked = false;
-      try {
-        await cb<void>((done) => f.ext_openssh_hardlink(tmp, path, done));
-        linked = true;
-      } catch {
-        // 目标已存在或服务器不支持硬链接扩展，下面按存在性决定
-      }
-      if (linked) await cb<void>((done) => f.unlink(tmp, done));
-      else {
-        let taken = false;
-        try {
-          await cb<import("ssh2").Stats>((done) => f.lstat(path, done));
-          taken = true;
-        } catch {
-          // 目标不存在
-        }
-        if (taken) throw Error("文件已存在，请提供 version");
-        await cb<void>((done) => f.rename(tmp, path, done));
-      }
+      await publish(f, tmp, path);
     }
   } catch (e) {
     try {
@@ -677,4 +701,20 @@ export async function write(
     throw e;
   }
   return { version: hash(data), backup };
+}
+
+export async function publish(f: SFTPWrapper, tmp: string, path: string) {
+  try {
+    await cb<void>((done) => f.ext_openssh_hardlink(tmp, path, done));
+  } catch {
+    try {
+      await cb<import("ssh2").Stats>((done) => f.lstat(path, done));
+    } catch (e) {
+      if ((e as { code?: number }).code !== 2) throw e;
+      await cb<void>((done) => f.rename(tmp, path, done));
+      return;
+    }
+    throw Error("文件已存在，请提供 version");
+  }
+  await cb<void>((done) => f.unlink(tmp, done));
 }

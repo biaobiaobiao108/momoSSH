@@ -126,6 +126,8 @@ export async function unlock(id: string) {
   );
   // 并发连接共用同一解密结果；凭据变更时 put('key') 已失效 records 缓存，
   // 下次 unlock 必须重解密，这里在 put/remove 时同步清掉对应项（见上方）。
+  if (!vaults().some((x) => x.id === id && x.cipher === v.cipher))
+    throw Error("凭据已变更");
   unlocked.set(id, value);
   return value;
 }

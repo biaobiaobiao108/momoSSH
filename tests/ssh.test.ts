@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { test, expect, afterAll } from "bun:test";
 import { Server, utils } from "ssh2";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { readdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 const dir = mkdtempSync("/tmp/momo-");
 process.env.DATA_DIR = dir;
@@ -81,6 +81,31 @@ test("pinned SSH exec and terminal", async () => {
   ).rejects.toThrow();
   store.put("host", h);
   expect(store.allowed()).toHaveLength(1);
+  const a = { ...h, id: "a", jump: "b" },
+    b = { ...h, id: "b", jump: "a" };
+  store.put("host", a);
+  store.put("host", b);
+  await Promise.all([
+    expect(connect("", a)).rejects.toThrow("循环"),
+    expect(connect("", b)).rejects.toThrow("循环"),
+  ]);
+  store.remove("host", "a");
+  store.remove("host", "b");
+  const concurrent = await Promise.allSettled(
+    Array.from({ length: 33 }, () =>
+      start("concurrent", "local", "exec", "demo", 3000),
+    ),
+  );
+  expect(concurrent.filter((r) => r.status === "fulfilled")).toHaveLength(32);
+  expect(concurrent[32]).toMatchObject({
+    status: "rejected",
+    reason: new Error("会话数量已达上限"),
+  });
+  expect(
+    await start("concurrent", "local", "exec", "demo", 3000),
+  ).toMatchObject({
+    stdout: "hello",
+  });
   const r = await start("", "local", "exec", "demo", 1500);
   expect(r).toMatchObject({ stdout: "hello", stderr: "warning", exitCode: 3 });
   expect(await start("", "local", "exec", "wait", 100)).toMatchObject({
@@ -88,6 +113,14 @@ test("pinned SSH exec and terminal", async () => {
   });
   const id = (await start("", "local", "session", "", 0)).id;
   const s = sessions.get(id)!;
+  const other = { ...h, id: "other" };
+  store.put("host", other);
+  const second = await start("", "other", "session", "", 0);
+  store.put("host", { ...other, jump: "gateway" });
+  reset(new Set(["gateway"]));
+  expect(sessions.has(second.id)).toBe(false);
+  expect(sessions.has(id)).toBe(true);
+  store.remove("host", "other");
   s.ch.write("echo");
   await Bun.sleep(150);
   expect(read(s).stdout).toBe("echo");
@@ -238,6 +271,54 @@ test("pinned SSH exec and terminal", async () => {
     const { files, get, write } = await import("../server/ssh");
     const f = await files("", "local");
     try {
+      const invalid = Buffer.from([0x61, 0xff]);
+      await write(f, "invalid", invalid);
+      await expect(
+        invoke("edit_file", {
+          host: "local",
+          path: "invalid",
+          search: "a",
+          replacement: "b",
+          apply: true,
+          version: store.hash(invalid),
+        }),
+      ).rejects.toThrow();
+      expect(await get(f, "invalid")).toEqual(invalid);
+      const copy = {
+        host: "local",
+        toHost: "local",
+        path: "invalid",
+        to: "copy",
+      };
+      await expect(
+        invoke("transfer_file", { ...copy, path: "missing" }),
+      ).rejects.toThrow();
+      expect(readdirSync(dir).filter((x) => x.startsWith("copy"))).toEqual([]);
+      const big = randomBytes(1024 * 1024);
+      writeFileSync(dir + "/big", big);
+      const abort = new AbortController();
+      const interrupted = invoke(
+        "transfer_file",
+        { ...copy, path: "big" },
+        abort.signal,
+      );
+      for (
+        let i = 0;
+        i < 100 && !readdirSync(dir).some((x) => x.startsWith("copy.momo-"));
+        i++
+      )
+        await Bun.sleep(1);
+      abort.abort();
+      await expect(interrupted).rejects.toThrow();
+      expect(readdirSync(dir).filter((x) => x.startsWith("copy"))).toEqual([]);
+      await invoke("transfer_file", { ...copy, path: "big", to: "complete" });
+      expect(store.hash(await get(f, "complete"))).toBe(store.hash(big));
+      await invoke("transfer_file", copy);
+      expect(await get(f, "copy")).toEqual(invalid);
+      await expect(invoke("transfer_file", copy)).rejects.toThrow("已存在");
+      expect(readdirSync(dir).filter((x) => x.startsWith("copy"))).toEqual([
+        "copy",
+      ]);
       const { chunk, range } = await import("../server/transfer");
       const p = { path: "large", host: "local", offset: 0, data: "YWJj" };
       const first = await chunk(f, "", p);

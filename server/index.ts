@@ -1,5 +1,4 @@
 import {
-  allowed,
   db,
   host,
   hosts,
@@ -14,7 +13,7 @@ import {
 } from "./store";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { invoke, mcp, message } from "./tools";
-import { buffered, connect, reset, sessions, resize } from "./ssh";
+import { buffered, checkJumps, connect, reset, sessions, resize } from "./ssh";
 import { z } from "zod";
 const origin = new URL(process.env.PUBLIC_URL || "http://localhost:3000")
   .origin;
@@ -79,7 +78,7 @@ async function loadAsset(name: string) {
   if (await gz.exists()) entry.gzip = new Uint8Array(await gz.arrayBuffer());
   const raw = Bun.file("dist/" + name);
   if (await raw.exists()) entry.raw = new Uint8Array(await raw.arrayBuffer());
-  assetCache.set(name, entry);
+  if (entry.raw || entry.gzip) assetCache.set(name, entry);
   return entry;
 }
 const auditRecent = db.prepare(
@@ -188,7 +187,7 @@ const app = Bun.serve<{ id: string; login: string }>({
       if (op === "state") {
         flushAudit();
         return reply({
-          hosts: allowed(),
+          hosts: hosts(),
           keys: keys(),
           audit: auditRecent.all(),
         });
@@ -210,11 +209,18 @@ const app = Bun.serve<{ id: string; login: string }>({
           const id = name.parse(p.id);
           if (op === "key") {
             await saveKey(p);
-            reset();
+            reset(
+              new Set(
+                hosts()
+                  .filter((h) => h.credential === id)
+                  .map((h) => h.id),
+              ),
+            );
           }
           if (op === "host") {
             const h = host.parse(p);
             if (!keys().includes(h.credential)) throw Error("凭据不存在");
+            checkJumps(h);
             const prior = hosts().find((x) => x.id === id);
             if (
               prior &&
@@ -226,13 +232,14 @@ const app = Bun.serve<{ id: string; login: string }>({
                   "username",
                   "jump",
                   "credential",
+                  "enabled",
                 ] as const
               ).some((k) => prior[k] !== h[k])
             ) {
+              reset(new Set([id]));
               audit("Web", id, "identity_changed", "sessions_reset");
             }
             put("host", h);
-            reset();
           }
           if (op === "remove") {
             const k = z.enum(["key", "host"]).parse(p.kind);
@@ -241,7 +248,7 @@ const app = Bun.serve<{ id: string; login: string }>({
               (k === "host" && hosts().some((h) => h.jump === id))
             )
               throw Error("仍被设备引用");
-            reset();
+            if (k === "host") reset(new Set([id]));
             remove(k, id);
           }
           audit("Web", id, op, "ok");

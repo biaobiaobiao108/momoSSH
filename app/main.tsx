@@ -273,12 +273,8 @@ function App() {
       </main>
     );
   const hosts = state.hosts,
-    groups = hosts.reduce<Record<string, Host[]>>((acc, h) => {
-      const k = h.group || "未分组";
-      (acc[k] ??= []).push(h);
-      return acc;
-    }, {}),
-    target = hosts.find((h) => h.id === host);
+    groups = Object.groupBy(hosts, (h) => h.group || "未分组"),
+    target = hosts.find((h) => h.enabled && h.id === host);
   const filtered = hosts.filter((h) =>
     [h.id, h.address, h.group, h.os]
       .join(" ")
@@ -644,6 +640,7 @@ function App() {
                       <summary aria-label="更多操作">•••</summary>
                       <div>
                         <button
+                          disabled={!h.enabled}
                           onClick={async () => {
                             setBusy(h.id);
                             try {
@@ -812,7 +809,7 @@ function App() {
           </div>
           {page === "终端" && shown && <Grip axis="x" />}
           {visited
-            .filter((id) => hosts.some((h) => h.id === id))
+            .filter((id) => hosts.some((h) => h.enabled && h.id === id))
             .map((id) => (
               <div key={id} className="fileWrap" hidden={id !== shown}>
                 <React.Suspense fallback={<div className="skeleton" />}>

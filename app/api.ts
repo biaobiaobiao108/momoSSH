@@ -68,3 +68,39 @@ export function b64decode(text: string) {
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes;
 }
+
+type Metadata = { size: number; mtime: number };
+export async function download(
+  { size, mtime }: Metadata,
+  read: (
+    offset: number,
+    limit: number,
+  ) => Promise<Metadata & { offset: number; data: string }>,
+  advance: (bytes: number, total: number) => void,
+) {
+  const chunk = 1048576;
+  const parts: Blob[] = [];
+  const count = Math.max(1, Math.ceil(size / chunk));
+  let next = 0,
+    received = 0;
+  async function worker() {
+    while (next < count) {
+      const index = next++;
+      const offset = index * chunk;
+      const b = await read(offset, chunk);
+      const bytes = b64decode(b.data);
+      if (
+        b.size !== size ||
+        b.mtime !== mtime ||
+        b.offset !== Math.min(size, offset + chunk) ||
+        bytes.length !== b.offset - offset
+      )
+        throw Error("文件已变化，请刷新目录");
+      parts[index] = new Blob([bytes]);
+      received += bytes.length;
+      advance(received, size);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(count, 6) }, worker));
+  return new Blob(parts);
+}

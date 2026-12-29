@@ -3,7 +3,7 @@ import { EditorView, basicSetup } from "codemirror";
 import { json } from "@codemirror/lang-json";
 import { Folder, File } from "lucide-react";
 import { ask, toast, leave, dirty } from "./ui";
-import { api, b64decode, b64encode } from "./api";
+import { api, b64decode, b64encode, download } from "./api";
 // MergeView 仅在保存确认时使用，动态加载避免浏览目录时拉取合并视图代码
 const Diff = React.lazy(async () => {
   const { MergeView } = await import("@codemirror/merge");
@@ -88,6 +88,7 @@ export function Files({ host }: { host: string }) {
         report(name + " · " + Math.round((n * 100) / Math.max(1, size)) + "%"),
       );
     } finally {
+      controller.abort();
       current.current = null;
       report(undefined);
     }
@@ -117,10 +118,19 @@ export function Files({ host }: { host: string }) {
   useEffect(() => {
     void ls(".");
   }, [ls]);
+  const [saving, setSaving] = useState(false);
+  const baseline = useRef({ data: "", version: "" });
+  function track(data: string) {
+    const changed = data !== baseline.current.data;
+    setModified(changed);
+    if (changed) dirty.add(key.current);
+    else dirty.delete(key.current);
+  }
   useEffect(() => {
     setModified(false);
     dirty.delete(key.current);
     if (file) {
+      baseline.current = file;
       view.current = new EditorView({
         parent: ed.current!,
         doc: file.data,
@@ -128,16 +138,16 @@ export function Files({ host }: { host: string }) {
           basicSetup,
           EditorView.updateListener.of((u) => {
             if (u.docChanged) {
-              const changed = u.state.doc.toString() !== file.data;
-              setModified(changed);
-              if (changed) dirty.add(key.current);
-              else dirty.delete(key.current);
+              track(u.state.doc.toString());
             }
           }),
           ...(file.path.endsWith(".json") ? [json()] : []),
         ],
       });
-      return () => view.current?.destroy();
+      return () => {
+        view.current?.destroy();
+        view.current = null;
+      };
     }
   }, [file]);
   async function open(p: string) {
@@ -209,48 +219,53 @@ export function Files({ host }: { host: string }) {
             <button
               ref={save}
               className="primary"
-              disabled={!modified}
+              disabled={!modified || saving}
               onClick={async () => {
-                const data = view.current!.state.doc.toString();
+                const editor = view.current!;
+                const data = editor.state.doc.toString();
                 if (
                   !(await ask(
                     "确认保存修改？",
                     undefined,
                     ["保存"],
                     <React.Suspense fallback={null}>
-                      <Diff before={file.data} after={data} />
+                      <Diff before={baseline.current.data} after={data} />
                     </React.Suspense>,
                   ))
                 )
                   return;
-                const r = await api<{ backup: string; version: string }>(
-                  "write_file",
-                  {
-                    host,
-                    path: file.path,
-                    version: file.version,
-                    data,
-                  },
-                );
-                setBackup(r.backup);
-                toast("已保存，备份 " + r.backup);
-                // write_file 已按内容算好新 version 并在服务端校验落盘，
-                // 直接更新本地状态，不再整文件重读一遍。
-                setFile({ path: file.path, version: r.version, data });
-                setModified(false);
-                dirty.delete(key.current);
+                setSaving(true);
+                try {
+                  const r = await api<{ backup: string; version: string }>(
+                    "write_file",
+                    {
+                      host,
+                      path: file.path,
+                      version: baseline.current.version,
+                      data,
+                    },
+                  );
+                  if (view.current !== editor) return;
+                  setBackup(r.backup);
+                  toast("已保存，备份 " + r.backup);
+                  baseline.current = { version: r.version, data };
+                  track(editor.state.doc.toString());
+                } finally {
+                  setSaving(false);
+                }
               }}
             >
               保存
             </button>
             {backup && (
               <button
+                disabled={saving}
                 onClick={async () => {
                   if (!(await ask("用备份替换当前文件？"))) return;
                   await api("restore_file", {
                     host,
                     path: file.path,
-                    version: file.version,
+                    version: baseline.current.version,
                     backup,
                   });
                   setBackup("");
@@ -261,6 +276,7 @@ export function Files({ host }: { host: string }) {
               </button>
             )}
             <button
+              disabled={saving}
               onClick={async () => {
                 if (modified && !(await leave())) return;
                 setFile(undefined);
@@ -412,49 +428,19 @@ export function Files({ host }: { host: string }) {
                             await transfer(
                               r.filename,
                               async (signal, advance) => {
-                                const parts: BlobPart[] = [];
-                                const CHUNK = 1048576;
-                                const total = r.attrs.size;
-                                const offsets: number[] = [];
-                                for (let o = 0; o < total; o += CHUNK)
-                                  offsets.push(o);
-                                if (!offsets.length) offsets.push(0);
-                                let downloaded = 0;
-                                // 分块并行取齐后统一校验 size/mtime 再组装：
-                                // flymoo 上 4MiB 实测 542ms→55ms；任一分块的
-                                // size/mtime 与目录项不一致即整单报错，不落残缺文件。
-                                const fetched = await Promise.all(
-                                  offsets.map(async (offset) => {
-                                    signal.throwIfAborted();
-                                    const b = await api<{
-                                      data: string;
-                                      size: number;
-                                      mtime: number;
-                                      offset: number;
-                                    }>(
+                                const blob = await download(
+                                  r.attrs,
+                                  async (offset, limit) =>
+                                    api(
                                       "read_chunk",
-                                      { host, path: p, offset, limit: CHUNK },
+                                      { host, path: p, offset, limit },
                                       signal,
-                                    );
-                                    downloaded += b.offset - offset;
-                                    advance(downloaded, total);
-                                    if (
-                                      b.size !== total ||
-                                      (b.offset === offset && total > 0)
-                                    )
-                                      throw Error("文件已变化，请刷新目录");
-                                    return b;
-                                  }),
+                                    ),
+                                  advance,
                                 );
-                                const mtime = fetched[0]?.mtime;
-                                if (fetched.some((b) => b.mtime !== mtime))
-                                  throw Error("文件已变化，请刷新目录");
-                                // fetched 已按 offsets 顺序返回（Promise.all 保序），无需再排
-                                for (const b of fetched)
-                                  parts.push(b64decode(b.data));
                                 signal.throwIfAborted();
                                 const a = document.createElement("a");
-                                a.href = URL.createObjectURL(new Blob(parts));
+                                a.href = URL.createObjectURL(blob);
                                 a.download = r.filename;
                                 a.click();
                                 setTimeout(

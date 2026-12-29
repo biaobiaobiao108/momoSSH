@@ -1,6 +1,7 @@
 import type { SFTPWrapper, Stats } from "ssh2";
 import { createHash } from "node:crypto";
-import { cb } from "./ssh";
+import { pipeline } from "node:stream/promises";
+import { cb, publish } from "./ssh";
 import { token, hash } from "./store";
 const pending = new Map<
   string,
@@ -79,25 +80,7 @@ export async function chunk(
       const verify = createHash("sha256");
       for await (const b of f.createReadStream(tmp)) verify.update(b as Buffer);
       if (verify.digest("hex") !== result.sha256) throw Error("文件校验失败");
-      let linked = false;
-      try {
-        await cb<void>((done) => f.ext_openssh_hardlink(tmp, p.path, done));
-        linked = true;
-      } catch {
-        // 目标已存在或服务器不支持硬链接扩展，下面按存在性决定
-      }
-      if (linked) await cb<void>((done) => f.unlink(tmp, done));
-      else {
-        let taken = false;
-        try {
-          await cb<Stats>((done) => f.lstat(p.path, done));
-          taken = true;
-        } catch {
-          // 目标不存在
-        }
-        if (taken) throw Error("文件已存在");
-        await cb<void>((done) => f.rename(tmp, p.path, done));
-      }
+      await publish(f, tmp, p.path);
       pending.delete(id);
     }
     return result;
@@ -160,4 +143,34 @@ export async function range(
 ) {
   const { bytes, ...meta } = await readRange(f, path, offset, limit);
   return { ...meta, data: bytes.toString("base64"), sha256: hash(bytes) };
+}
+
+export async function copyFile(
+  source: SFTPWrapper,
+  path: string,
+  dest: SFTPWrapper,
+  to: string,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const tmp = to + ".momo-" + token();
+  const handle = await cb<Buffer>((done) => dest.open(tmp, "wx", 0o600, done));
+  try {
+    await pipeline(
+      source.createReadStream(path),
+      dest.createWriteStream(tmp, { handle }),
+      { signal },
+    );
+    signal?.throwIfAborted();
+    await publish(dest, tmp, to);
+  } catch (error) {
+    try {
+      await cb<void>((done) => dest.unlink(tmp, done));
+    } catch (cleanup) {
+      throw new AggregateError([error, cleanup], "复制失败，临时文件清理失败", {
+        cause: cleanup,
+      });
+    }
+    throw error;
+  }
 }

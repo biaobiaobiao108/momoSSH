@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 test("admin and MCP lifecycle", async () => {
   const dir = mkdtempSync("/tmp/momo-http-");
@@ -7,7 +7,9 @@ test("admin and MCP lifecycle", async () => {
   const origin = "http://127.0.0.1:36794",
     password = randomBytes(16).toString("hex"),
     mcpToken = randomBytes(32).toString("hex");
-  const child = Bun.spawn(["bun", "server/index.ts"], {
+  mkdirSync(dir + "/dist");
+  const child = Bun.spawn(["bun", import.meta.dir + "/../server/index.ts"], {
+    cwd: dir,
     env: {
       ...process.env,
       PORT: "36794",
@@ -21,6 +23,10 @@ test("admin and MCP lifecycle", async () => {
   });
   try {
     await child.stdout.getReader().read();
+    const asset = origin + "/later.js";
+    expect((await fetch(asset)).status).toBe(404);
+    writeFileSync(dir + "/dist/later.js", "ok");
+    expect(await (await fetch(asset)).text()).toBe("ok");
     let cookie = "";
     function post(path: string, obj: unknown) {
       return fetch(origin + "/" + path, {
@@ -52,6 +58,19 @@ test("admin and MCP lifecycle", async () => {
     };
     expect((await post("host", host)).status).toBe(200);
     expect(await (await post("state", {})).text()).not.toContain(secret);
+    expect((await post("host", { ...host, jump: "test" })).status).toBe(400);
+    expect(
+      (await post("host", { ...host, id: "other", jump: "test" })).status,
+    ).toBe(200);
+    expect((await post("host", { ...host, jump: "other" })).status).toBe(400);
+    expect(
+      (await post("host", { ...host, id: "other", enabled: false })).status,
+    ).toBe(200);
+    const state = (await (await post("state", {})).json()) as {
+      hosts: { id: string; enabled: boolean }[];
+    };
+    expect(state.hosts.find((h) => h.id === "other")?.enabled).toBe(false);
+    expect((await post("test_connection", { host: "other" })).status).toBe(400);
     const url = origin + "/mcp/" + mcpToken;
     expect((await post("mcp/wrong-token-value-0000000000", {})).status).toBe(
       401,
@@ -87,6 +106,11 @@ test("admin and MCP lifecycle", async () => {
     ).toContain("test");
     const call = async (name: string, args: unknown) =>
       await (await rpc("tools/call", { name, arguments: args })).text();
+    expect(await call("list_hosts", {})).not.toContain("other");
+    cookie = login.headers.get("set-cookie")!.split(";")[0] ?? "";
+    expect((await post("host", { ...host, id: "other" })).status).toBe(200);
+    cookie = "";
+    expect(await call("list_hosts", {})).toContain("other");
     const info = await call("get_host", { host: "test" });
     expect(info.split("127.0.0.1")).toHaveLength(2);
     expect(list).toContain("read_output");

@@ -1,8 +1,7 @@
 import { toolResult } from "./response";
-import { readRange, range, chunk } from "./transfer";
+import { copyFile, readRange, range, chunk } from "./transfer";
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { pipeline } from "node:stream/promises";
 import { allowed, audit, db, hash, name } from "./store";
 import packageJson from "../package.json";
 const jobHistoryStmt = db.prepare(
@@ -546,7 +545,7 @@ function register(server?: McpServer, actor = "") {
     try {
       return await run(f);
     } finally {
-      releaseFiles(a, h);
+      releaseFiles(a, h, f);
     }
   }
   tool(
@@ -653,7 +652,9 @@ function register(server?: McpServer, actor = "") {
     (a, p) =>
       use(a, p.host, async (f) => {
         const b = await get(f, p.path);
-        const parts = b.toString().split(p.search);
+        const parts = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+          .decode(b)
+          .split(p.search);
         if (hash(b) !== p.version || parts.length !== 2)
           throw Error("版本或匹配数量错误");
         const data = parts.join(p.replacement);
@@ -742,13 +743,7 @@ function register(server?: McpServer, actor = "") {
     false,
     (a, p, s) =>
       use(a, p.host, (f) =>
-        use(a, p.toHost, async (dest) => {
-          await pipeline(
-            f.createReadStream(p.path),
-            dest.createWriteStream(p.to, { flags: "wx", mode: 384 }),
-            { signal: s },
-          );
-        }),
+        use(a, p.toHost, (dest) => copyFile(f, p.path, dest, p.to, s)),
       ),
   );
 }
