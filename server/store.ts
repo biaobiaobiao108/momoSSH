@@ -15,9 +15,7 @@ const aes = await crypto.subtle.importKey("raw", key, "AES-GCM", false, [
 ]);
 export const db = new Database(dir + "/momo.sqlite");
 db.run("PRAGMA journal_mode=WAL");
-// WAL 下 synchronous=NORMAL 仍保证提交不丢数据（断电最多丢最后一两笔事务），
-// 审计与任务落盘不再逐条 fsync；cache_size 扩大读缓存，避免反复读盘。
-db.run("PRAGMA synchronous=NORMAL");
+db.run("PRAGMA synchronous=FULL");
 db.run("PRAGMA cache_size=-16000");
 db.run("PRAGMA temp_store=MEMORY");
 db.run(
@@ -29,7 +27,17 @@ db.run(
 const byKey = db.prepare("select v from records where k=?");
 const insertRecord = db.prepare("insert or replace into records values(?,?,?)");
 const deleteRecord = db.prepare("delete from records where k=? and id=?");
-const insertAudit = db.prepare("insert into audit values(?,?,?,?,?)");
+for (const field of ["requestId", "detail"]) {
+  if (
+    !db
+      .query("select 1 from pragma_table_info('audit') where name=?")
+      .get(field)
+  )
+    db.run("alter table audit add column " + field + " TEXT");
+}
+const insertAudit = db.prepare(
+  "insert into audit(t,actor,host,action,result,requestId,detail) values(?,?,?,?,?,?,?)",
+);
 export const hash = (s: string | Buffer) =>
   createHash("sha256").update(s).digest("hex");
 export const token = () => randomBytes(32).toString("hex");
@@ -132,37 +140,38 @@ export async function unlock(id: string) {
   return value;
 }
 const unlocked = new Map<string, ReturnType<typeof credential.parse>>();
-// 审计先入内存队列，定时批量写事务；进程异常退出最多丢一个刷新窗口，
-// 但正常路径（同步返回前已排队）不丢。Web 端查询审计走已落盘数据，
-// 队列里未落盘的一批由下一次刷新补写。
-const pending: [number, string, string, string, string][] = [];
-let auditTimer: ReturnType<typeof setTimeout> | undefined;
-export function flushAudit() {
-  if (!pending.length) return;
-  const rows = pending.splice(0, pending.length);
-  db.transaction((batch: typeof rows) => {
-    for (const r of batch) insertAudit.run(r[0], r[1], r[2], r[3], r[4]);
-  })(rows);
-}
 export function audit(
   actor: string,
   h: string,
   action: string,
   result: string,
+  requestId: string = crypto.randomUUID(),
+  detail: unknown = {},
 ) {
-  pending.push([Date.now(), actor, h, action, result]);
-  if (pending.length >= 500) flushAudit();
-  else if (!auditTimer) {
-    auditTimer = setTimeout(() => {
-      auditTimer = undefined;
-      flushAudit();
-    }, 1000);
-    auditTimer.unref?.();
+  try {
+    insertAudit.run(
+      Date.now(),
+      actor,
+      h,
+      action,
+      result,
+      requestId,
+      JSON.stringify(detail),
+    );
+  } catch {
+    throw Error("审计写入失败，操作结果可能未知，请先核实");
   }
 }
+export const clients = new Map<
+  string,
+  { hosts: string[]; readOnly: boolean }
+>();
 export const hosts = () => list("host", host);
-// 旧版按客户端授权的记录在此清除；任务表只保留 Web 与单一 MCP 两个身份的历史
-db.run("delete from records where k='grant'");
-export function allowed() {
-  return hosts().filter((h) => h.enabled);
+export function allowed(actor = "") {
+  const scope = clients.get(actor);
+  return hosts().filter(
+    (h) =>
+      h.enabled &&
+      (scope ? scope.hosts.includes(h.id) : actor === "" || actor === "mcp"),
+  );
 }

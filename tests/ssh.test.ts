@@ -1,7 +1,13 @@
 import { spawn } from "node:child_process";
 import { test, expect, afterAll } from "bun:test";
 import { Server, utils } from "ssh2";
-import { readdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  readdirSync,
+  mkdtempSync,
+  writeFileSync,
+  rmSync,
+} from "node:fs";
 import { randomBytes } from "node:crypto";
 const dir = mkdtempSync("/tmp/momo-");
 process.env.DATA_DIR = dir;
@@ -46,7 +52,16 @@ const ssh = new Server(
             .on("pty", (accept) => accept())
             .on("shell", (accept) => {
               const stream = accept();
-              stream.on("data", (b: Buffer) => stream.write(b));
+              stream.on("data", (b: Buffer) => {
+                stream.write(b);
+                if (b.toString().startsWith("sh -c 'sleep 0.05; exit 7'")) {
+                  const child = spawn("/bin/sh", ["-c", b.toString().trim()]);
+                  child.stdout.on("data", (data: Buffer) => {
+                    stream.write(data.subarray(0, 8));
+                    setTimeout(() => stream.write(data.subarray(8)), 15);
+                  });
+                }
+              });
             });
         }),
       );
@@ -91,6 +106,7 @@ test("pinned SSH exec and terminal", async () => {
   ]);
   store.remove("host", "a");
   store.remove("host", "b");
+  store.clients.set("concurrent", { hosts: ["local"], readOnly: false });
   const concurrent = await Promise.allSettled(
     Array.from({ length: 33 }, () =>
       start("concurrent", "local", "exec", "demo", 3000),
@@ -230,8 +246,57 @@ test("pinned SSH exec and terminal", async () => {
   expect(
     await invoke("read_session", { id, match: "ready", cursor: 9, waitMs: 10 }),
   ).toMatchObject({ reason: "timeout", stdout: "" });
+  expect(
+    await invoke("write_session", {
+      id,
+      data: "sleep 0.05; exit 7",
+      completion: true,
+      waitMs: 1000,
+    }),
+  ).toMatchObject({ reason: "completed", commandExitCode: 7 });
+  expect(
+    await invoke("write_session", {
+      id,
+      data: "missing",
+      completion: true,
+      waitMs: 30,
+    }),
+  ).toMatchObject({ reason: "timeout", commandExitCode: null });
+  expect(await invoke("test_connection", { host: "local" })).toMatchObject({
+    reused: true,
+    verification: "pool",
+  });
+  for (const [mode, stdout] of [
+    ["summary", ""],
+    ["tail", "lo"],
+    ["head_tail", "ho"],
+  ]) {
+    const clipped = (
+      await call("exec_command", {
+        host: "local",
+        command: "demo",
+        limit: 2,
+        mode,
+      })
+    ).structuredContent;
+    expect(clipped).toMatchObject({
+      stdout,
+      hasMore: true,
+      truncated: false,
+      total: 5,
+    });
+    expect(
+      (await call("read_output", { id: clipped.id })).structuredContent.stdout,
+    ).toBe("hello");
+  }
+  expect(
+    await invoke("read_session", { id, until: "closed", waitMs: 5 }),
+  ).toMatchObject({ reason: "timeout" });
+  expect(
+    await invoke("read_session", { id, until: "output", waitMs: 5 }),
+  ).toMatchObject({ reason: "output" });
   const controller = new AbortController();
-  const pending = waitFor(s, 1000, controller.signal, "missing");
+  const pending = waitFor(s, 1000, controller.signal, "never emitted");
   controller.abort();
   await expect(pending).rejects.toThrow();
   expect(s.changed.size).toBe(0);
@@ -271,6 +336,177 @@ test("pinned SSH exec and terminal", async () => {
     const { files, get, write } = await import("../server/ssh");
     const f = await files("", "local");
     try {
+      const host = "local";
+      mkdirSync(dir + "/configs");
+      const paths = ["configs/a", "configs/b", "configs/c"];
+      const original = "one=1\ntwo=2\n";
+      for (const path of [...paths, "configs/.hidden"])
+        writeFileSync(dir + "/" + path, original);
+      const edits = [
+        { search: "one=1", replacement: "one=3" },
+        { search: "two=2", replacement: "two=4" },
+      ];
+      const items = paths.map((path) => ({
+        path,
+        version: store.hash(original),
+        edits,
+      }));
+      const firstPage = (
+        await call("list_directory", { host, path: "configs", limit: 2 })
+      ).structuredContent;
+      expect(firstPage).toMatchObject({
+        hasMore: true,
+        cursor: 2,
+        entries: [{ filename: ".hidden" }, { filename: "a" }],
+      });
+      expect(
+        (
+          await call("search_files", {
+            host,
+            path: "configs",
+            name: "b",
+            type: "file",
+          })
+        ).structuredContent.entries,
+      ).toMatchObject([{ path: "configs/b" }]);
+      const query = { host, path: "configs", query: "=", limit: 1 };
+      const found = (await call("search_content", query)).structuredContent;
+      expect(found).toMatchObject({
+        entries: [{ path: "configs/a", line: 1 }],
+        hasMore: true,
+      });
+      expect(
+        (
+          await call("search_content", {
+            ...query,
+            cursor: found.cursor,
+            lineCursor: found.lineCursor,
+          })
+        ).structuredContent.entries,
+      ).toMatchObject([{ path: "configs/a", line: 2 }]);
+      expect(
+        (
+          await call("read_files", {
+            host,
+            files: paths.map((path) => ({ path })),
+          })
+        ).structuredContent.results,
+      ).toMatchObject(
+        paths.map((path) => ({
+          path,
+          data: original,
+          version: store.hash(original),
+        })),
+      );
+      expect(
+        (await call("edit_files", { host, files: items })).structuredContent
+          .results,
+      ).toMatchObject(
+        paths.map((path) => ({ path, preview: "one=3\ntwo=4\n" })),
+      );
+      expect((await get(f, paths[0]!)).toString()).toBe(original);
+      const applied = (
+        await call("edit_files", {
+          host,
+          files: [
+            ...items,
+            { ...items[0], path: "configs/.hidden", version: "0".repeat(64) },
+          ],
+          apply: true,
+        })
+      ).structuredContent;
+      expect(applied.results).toMatchObject([
+        ...paths.map((path) => ({
+          path,
+          ok: true,
+          version: store.hash("one=3\ntwo=4\n"),
+        })),
+        { ok: false, code: "VERSION_CONFLICT" },
+      ]);
+      expect(
+        (
+          await call("search_content", {
+            host,
+            path: "configs",
+            query: "^one=[13]$",
+            regex: true,
+          })
+        ).structuredContent.entries,
+      ).toHaveLength(3);
+      expect(
+        (await call("search_content", { host, path: "configs", query: "one=" }))
+          .structuredContent.entries,
+      ).toHaveLength(3);
+      const rows = store.db
+        .query("select detail from audit where requestId=?")
+        .all(String(applied.requestId));
+      expect(rows).toHaveLength(2);
+      expect(JSON.stringify(rows)).toContain("backupHash");
+      expect(JSON.stringify(rows)).not.toContain("one=3");
+      const saved = (
+        applied.results as { backup: string; version: string }[]
+      )[0]!;
+      expect(
+        await invoke("restore_file", {
+          host,
+          path: paths[0],
+          backup: saved.backup,
+          version: saved.version,
+        }),
+      ).toMatchObject({ version: store.hash(original) });
+      const race = await Promise.all([
+        call("edit_file", { host, ...items[0], apply: true }),
+        call("edit_file", {
+          host,
+          ...items[0],
+          path: "./configs/a",
+          apply: true,
+        }),
+      ]);
+      expect(race.filter((r) => r.isError)).toHaveLength(1);
+      expect(
+        race.find((r) => r.isError)?.structuredContent.error,
+      ).toMatchObject({ code: "VERSION_CONFLICT" });
+      store.db.run(
+        "create trigger fail_audit before insert on audit begin select raise(abort,'test'); end",
+      );
+      try {
+        await expect(
+          invoke("write_file", { host, path: "blocked", data: "x" }),
+        ).rejects.toThrow("审计写入失败");
+      } finally {
+        store.db.run("drop trigger fail_audit");
+      }
+      expect(readdirSync(dir)).not.toContain("blocked");
+      const { reapUploads } = await import("../server/transfer");
+      await invoke("upload_chunk", {
+        host,
+        path: "stale",
+        offset: 0,
+        data: "YQ==",
+      });
+      await reapUploads(Infinity);
+      expect(readdirSync(dir).some((n) => n.startsWith("stale"))).toBe(false);
+      await expect(
+        invoke("edit_file", {
+          host,
+          path: "configs/a",
+          version: store.hash("one=3\ntwo=4\n"),
+          edits: [{ search: "=", replacement: "-" }],
+          apply: true,
+        }),
+      ).rejects.toThrow("匹配数量");
+      expect((await get(f, "configs/a")).toString()).toBe("one=3\ntwo=4\n");
+      expect(
+        (
+          await call("search_content", {
+            host,
+            path: "configs",
+            query: "[",
+            regex: true,
+          })
+        ).structuredContent.error,
+      ).toMatchObject({ code: "INVALID_ARGUMENT" });
       const invalid = Buffer.from([0x61, 0xff]);
       await write(f, "invalid", invalid);
       await expect(
@@ -337,6 +573,17 @@ test("pinned SSH exec and terminal", async () => {
         expect.objectContaining({ data: "bca", offset: 4, version: undefined }),
       );
       writeFileSync(dir + "/huge", Buffer.alloc(10 * 1024 * 1024, 97));
+      expect(
+        (
+          await call("read_files", {
+            host,
+            files: [{ path: "huge", limit: 500000 }, { path: "text" }],
+          })
+        ).structuredContent.results,
+      ).toMatchObject([
+        { offset: 262144, budgetLimited: true },
+        { code: "LIMIT_EXCEEDED", ok: false },
+      ]);
       const partial = await invoke("read_file", {
         host: "local",
         path: "huge",

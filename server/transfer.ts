@@ -6,6 +6,7 @@ import { token, hash } from "./store";
 const pending = new Map<
   string,
   {
+    wrapper: SFTPWrapper;
     actor: string;
     host: string;
     path: string;
@@ -15,10 +16,18 @@ const pending = new Map<
     last: number;
   }
 >();
-setInterval(() => {
-  for (const [id, v] of pending)
-    if (!v.busy && Date.now() - v.last > 3600000) pending.delete(id);
-}, 60000).unref();
+export async function reapUploads(now = Date.now()) {
+  for (const [id, v] of pending) {
+    if (v.busy || now - v.last < 900000) continue;
+    pending.delete(id);
+    try {
+      await cb<void>((done) => v.wrapper.unlink(v.path + ".momo-" + id, done));
+    } catch {
+      console.warn("上传临时文件清理失败", v.host);
+    }
+  }
+}
+setInterval(() => void reapUploads(), 60000).unref();
 export async function chunk(
   f: SFTPWrapper,
   actor: string,
@@ -31,10 +40,16 @@ export async function chunk(
     finish?: boolean;
     cancel?: boolean;
   },
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
+  if (!p.id && (p.offset !== 0 || p.cancel))
+    throw Error("上传 ID 或偏移量无效");
+  if (!p.id && pending.size >= 256) throw Error("上传会话数量已达上限");
   const id = p.id ?? token();
   if (!p.id)
     pending.set(id, {
+      wrapper: f,
       actor,
       host: p.host,
       path: p.path,
@@ -46,6 +61,7 @@ export async function chunk(
   const v = pending.get(id);
   if (
     !v ||
+    v.wrapper !== f ||
     v.actor !== actor ||
     v.host !== p.host ||
     v.path !== p.path ||
@@ -55,6 +71,7 @@ export async function chunk(
     throw Error("上传 ID 或偏移量无效");
   const tmp = p.path + ".momo-" + id;
   v.busy = true;
+  let created = false;
   try {
     if (p.cancel) {
       if (p.id) await cb<void>((done) => f.unlink(tmp, done));
@@ -69,6 +86,8 @@ export async function chunk(
     await cb<void>((done) =>
       f.writeFile(tmp, bytes, { flag: p.id ? "a" : "wx", mode: 384 }, done),
     );
+    created = true;
+    signal?.throwIfAborted();
     v.offset += bytes.length;
     v.digest.update(bytes);
     const result = {
@@ -78,14 +97,28 @@ export async function chunk(
     };
     if (p.finish) {
       const verify = createHash("sha256");
-      for await (const b of f.createReadStream(tmp)) verify.update(b as Buffer);
+      for await (const b of f.createReadStream(tmp)) {
+        signal?.throwIfAborted();
+        verify.update(b as Buffer);
+      }
+      signal?.throwIfAborted();
       if (verify.digest("hex") !== result.sha256) throw Error("文件校验失败");
       await publish(f, tmp, p.path);
       pending.delete(id);
     }
     return result;
   } catch (e) {
-    if (!p.id) pending.delete(id);
+    if (!p.id || signal?.aborted) {
+      pending.delete(id);
+      if (created || p.id)
+        try {
+          await cb<void>((done) => f.unlink(tmp, done));
+        } catch (cleanup) {
+          throw new AggregateError([e, cleanup], "上传失败，临时文件清理失败", {
+            cause: cleanup,
+          });
+        }
+    }
     throw e;
   } finally {
     v.busy = false;

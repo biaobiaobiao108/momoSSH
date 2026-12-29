@@ -690,6 +690,14 @@ section > header,
   background: var(--wash) !important;
   color: var(--muted);
 }
+.audit-search {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.audit-search input {
+  width: 16ch;
+}
 table {
   width: 100%;
   border-collapse: collapse;

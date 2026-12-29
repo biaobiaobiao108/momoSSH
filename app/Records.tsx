@@ -3,6 +3,14 @@ import { api, type State, type Job } from "./api";
 import { ask, copy, Modal } from "./ui";
 export function Audit({ rows }: { rows: State["audit"] }) {
   const [filter, set] = useState<Record<string, string>>({});
+  const query = useRef<HTMLInputElement>(null);
+  const [report, setReport] = useState<string>();
+  async function inspect(requestId: string) {
+    const records = await api<unknown[]>("audit", { requestId });
+    setReport(
+      records.length ? JSON.stringify(records, null, 2) : "未找到该请求",
+    );
+  }
   const cols = ["actor", "host", "action", "result"] as const;
   return (
     <section>
@@ -18,11 +26,32 @@ export function Audit({ rows }: { rows: State["audit"] }) {
             ))}
           </select>
         ))}
+        <form
+          className="audit-search"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            await inspect(query.current!.value.trim());
+          }}
+        >
+          <input
+            ref={query}
+            aria-label="请求 ID"
+            placeholder="请求 ID"
+            required
+          />
+          <button>查询</button>
+        </form>
       </header>
+      {report && (
+        <Modal title="审计详情" close={() => setReport(undefined)}>
+          <pre>{report}</pre>
+          <button onClick={() => copy(report)}>复制详情</button>
+        </Modal>
+      )}
       <table>
         <thead>
           <tr>
-            {["时间", "客户端", "设备", "操作", "结果"].map((s) => (
+            {["时间", "客户端", "设备", "操作", "结果", "请求 ID"].map((s) => (
               <th key={s}>{s}</th>
             ))}
           </tr>
@@ -36,6 +65,16 @@ export function Audit({ rows }: { rows: State["audit"] }) {
                 {cols.map((k) => (
                   <td key={k}>{r[k]}</td>
                 ))}
+                <td>
+                  {r.requestId && (
+                    <button
+                      title={r.requestId}
+                      onClick={() => inspect(r.requestId!)}
+                    >
+                      {r.requestId.slice(0, 8)}
+                    </button>
+                  )}
+                </td>
               </tr>
             ))}
         </tbody>

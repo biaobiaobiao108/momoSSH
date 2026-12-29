@@ -1,3 +1,4 @@
+import { reapUploads } from "./transfer";
 import {
   db,
   host,
@@ -9,9 +10,9 @@ import {
   saveKey,
   token,
   audit,
-  flushAudit,
+  clients,
 } from "./store";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import { invoke, mcp, message } from "./tools";
 import { buffered, checkJumps, connect, reset, sessions, resize } from "./ssh";
 import { z } from "zod";
@@ -20,15 +21,42 @@ const origin = new URL(process.env.PUBLIC_URL || "http://localhost:3000")
 const password = process.env.ADMIN_PASSWORD;
 if (!password || password.length < 16) throw Error("ADMIN_PASSWORD 至少 16 位");
 const mcpToken = process.env.MCP_TOKEN || "";
-if (mcpToken.length < 32) throw Error("MCP_TOKEN 至少 32 位");
+const identities = new Map<string, string>();
+function addIdentity(actor: string, secret: string) {
+  const digest = createHash("sha256").update(secret).digest("hex");
+  if (secret.length < 32 || identities.has(digest))
+    throw Error("MCP 令牌重复或不足 32 位");
+  identities.set(digest, actor);
+}
+if (mcpToken) addIdentity("mcp", mcpToken);
+if (process.env.MCP_CLIENTS) {
+  try {
+    const config = z
+      .array(
+        z.strictObject({
+          id: name,
+          token: z.string().regex(/^[A-Za-z0-9._~-]{32,256}$/),
+          hosts: z.array(name),
+          readOnly: z.boolean().default(true),
+        }),
+      )
+      .max(64)
+      .parse(JSON.parse(process.env.MCP_CLIENTS));
+    for (const c of config) {
+      const actor = "client/" + c.id;
+      if (clients.has(actor)) throw Error();
+      addIdentity(actor, c.token);
+      clients.set(actor, { hosts: c.hosts, readOnly: c.readOnly });
+    }
+  } catch {
+    throw Error("MCP_CLIENTS 配置无效或身份、令牌重复");
+  }
+}
+if (!identities.size) throw Error("需要 MCP_TOKEN 或 MCP_CLIENTS");
+delete process.env.MCP_CLIENTS;
 delete process.env.MCP_TOKEN;
 const digest = await Bun.password.hash(password);
 delete process.env.ADMIN_PASSWORD;
-const tokenDigest = createHash("sha256").update(mcpToken).digest();
-function tokenOk(supplied: string) {
-  const a = createHash("sha256").update(supplied).digest();
-  return timingSafeEqual(a, tokenDigest);
-}
 const logins = new Map<string, number>();
 const buckets = new Map<string, { count: number; reset: number }>();
 function limited(key: string, max: number) {
@@ -65,7 +93,7 @@ const cookie = (id: string) => ({
     (origin.startsWith("https:") ? "; Secure" : ""),
 });
 const writers = new Set<string>();
-const handler = mcp("mcp");
+const handlers = new Map<string, ReturnType<typeof mcp>>();
 // 静态资源预读进内存（含预压缩 .gz），重复请求不走 exists/open；
 // 资源名带 hash 后内容不变，缓存与进程生命周期一致。
 type AssetBytes = Uint8Array<ArrayBuffer>;
@@ -81,8 +109,12 @@ async function loadAsset(name: string) {
   if (entry.raw || entry.gzip) assetCache.set(name, entry);
   return entry;
 }
+db.run("create index if not exists audit_request on audit(requestId)");
+const auditRequest = db.prepare(
+  "select * from audit where requestId=? order by rowid",
+);
 const auditRecent = db.prepare(
-  "select * from audit order by rowid desc limit 200",
+  "select t,actor,host,action,result,requestId from audit order by rowid desc limit 200",
 );
 const app = Bun.serve<{ id: string; login: string }>({
   port: Number(process.env.PORT || 3000),
@@ -94,9 +126,23 @@ const app = Bun.serve<{ id: string; login: string }>({
     try {
       if (req.headers.has("origin") && req.headers.get("origin") !== origin)
         return reply({ error: "Origin" }, 403);
-      if (path.startsWith("/mcp/")) {
-        if (limited("mcp", 600)) return reply({}, 429);
-        if (!tokenOk(path.slice(5))) return reply({}, 401);
+      if (path === "/mcp" || path.startsWith("/mcp/")) {
+        const supplied =
+          path === "/mcp"
+            ? /^Bearer ([^ ]+)$/i.exec(
+                req.headers.get("authorization") ?? "",
+              )?.[1]
+            : path.slice(5);
+        const actor = supplied
+          ? identities.get(createHash("sha256").update(supplied).digest("hex"))
+          : undefined;
+        if (!actor) return reply({}, limited("unauthorized", 120) ? 429 : 401);
+        if (limited("mcp:" + actor, 600)) return reply({}, 429);
+        let handler = handlers.get(actor);
+        if (!handler) {
+          handler = mcp(actor);
+          handlers.set(actor, handler);
+        }
         return await handler.fetch(req);
       }
       if (
@@ -184,8 +230,16 @@ const app = Bun.serve<{ id: string; login: string }>({
         logins.delete(login);
         return reply({}, 200, cookie(""));
       }
+      if (op === "audit") {
+        const requestId = z.uuid().parse(p.requestId);
+        return reply(
+          (auditRequest.all(requestId) as { detail: string }[]).map((row) => ({
+            ...row,
+            detail: JSON.parse(row.detail) as unknown,
+          })),
+        );
+      }
       if (op === "state") {
-        flushAudit();
         return reply({
           hosts: hosts(),
           keys: keys(),
@@ -254,7 +308,7 @@ const app = Bun.serve<{ id: string; login: string }>({
           audit("Web", id, op, "ok");
           return reply({});
         } catch (e) {
-          audit("Web", typeof p.id === "string" ? p.id : op, op, "error");
+          audit("Web", name.safeParse(p.id).data ?? op, op, "error");
           throw e;
         }
       }
@@ -308,3 +362,9 @@ const app = Bun.serve<{ id: string; login: string }>({
   },
 });
 console.info("MoMo SSH", app.port);
+
+process.once("SIGTERM", () => {
+  void app.stop(true);
+  setTimeout(() => process.exit(1), 5000).unref();
+  void reapUploads(Infinity).then(() => process.exit(0));
+});

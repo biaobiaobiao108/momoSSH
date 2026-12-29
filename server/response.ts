@@ -22,7 +22,7 @@ function summary(key: string, r: Record<string, unknown>) {
     case "get_host":
       return "已读取设备信息。";
     case "test_connection":
-      return `SSH 连接可用，耗时 ${String(r.elapsedMs)} 毫秒。`;
+      return `${r.reused ? "复用 SSH 连接，未探测" : "SSH 握手成功"}，耗时 ${String(r.elapsedMs)} 毫秒。`;
     case "start_job":
       return "已启动后台任务。";
     case "get_job":
@@ -41,13 +41,27 @@ function summary(key: string, r: Record<string, unknown>) {
     case "read_session":
     case "write_session":
       return (
-        (r.reason === "timeout"
-          ? "等待超时。"
-          : r.reason === "matched"
-            ? "已匹配终端输出。"
-            : key === "write_session"
-              ? "已发送输入。"
-              : "已读取终端输出。") + more
+        (r.reason === "completed"
+          ? "命令退出码 " + String(r.commandExitCode) + "。"
+          : r.reason === "timeout"
+            ? "等待超时。"
+            : r.reason === "matched"
+              ? "已匹配终端输出。"
+              : key === "write_session"
+                ? "已发送输入。"
+                : "已读取终端输出。") + more
+      );
+    case "read_files":
+    case "edit_files":
+      return "批量处理结束，失败 " + String(r.failed) + " 项。";
+    case "search_content":
+    case "search_files":
+    case "list_directory":
+      return (
+        "返回 " +
+        String(Array.isArray(r.entries) ? r.entries.length : 0) +
+        " 项。" +
+        more
       );
     case "stat_file":
       return "已读取文件属性。";
@@ -55,6 +69,7 @@ function summary(key: string, r: Record<string, unknown>) {
     case "read_chunk":
       return `已读至字节偏移 ${String(r.offset)}，文件共 ${String(r.size)} 字节。`;
     case "edit_file":
+      if (r.unchanged) return "内容未变化，未写入文件。";
       if ("preview" in r) return "已生成编辑预览，文件未修改。";
       return "已保存并校验文件。";
     case "write_file":

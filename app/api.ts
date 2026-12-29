@@ -21,6 +21,7 @@ export type State = {
     host: string;
     action: string;
     result: string;
+    requestId: string | null;
   }[];
 };
 export type Job = Tab & { state: string; exitCode: number | null };

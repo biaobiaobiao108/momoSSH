@@ -100,6 +100,9 @@ export function checkJumps(h: Host) {
     h = next;
   }
 }
+export function pooled(actor: string, id: string) {
+  return pool.has(actor + ":" + id);
+}
 export async function connect(
   actor: string,
   h: Host,
@@ -175,7 +178,7 @@ export async function connect(
   return p;
 }
 export function target(actor: string, id: string) {
-  const h = allowed().find((x) => x.id === id);
+  const h = allowed(actor).find((x) => x.id === id);
   if (!h) throw Error("设备未授权或已停用");
   return h;
 }
@@ -267,8 +270,8 @@ function bufSliceFrom(b: Buffer_, from: number) {
   return from <= 0 ? text : text.slice(Math.min(from, text.length));
 }
 export function read(s: Session, cursor = 0) {
-  const outLen = retainedLen(s.outBuf),
-    errLen = retainedLen(s.errBuf);
+  const outLen = retainedText(s.outBuf).length,
+    errLen = retainedText(s.errBuf).length;
   const outStart = Math.max(0, cursor - s.total + outLen);
   // 返回值契约不变：stdout 为游标起的保留文本，stderr 为完整保留文本，
   // 由 page() 按双游标再切片。这里不预先切片 stderr，避免双重切片错位。
@@ -283,7 +286,14 @@ export function read(s: Session, cursor = 0) {
 export function buffered(s: Session) {
   return retainedText(s.outBuf);
 }
-type Position = { cursor?: number; stderrCursor?: number; limit?: number };
+export const defaultLimit = 16384;
+export type OutputMode = "full" | "summary" | "tail" | "head_tail";
+type Position = {
+  mode?: OutputMode;
+  cursor?: number;
+  stderrCursor?: number;
+  limit?: number;
+};
 function slice(text: string, total: number, from: number, limit: number) {
   const base = total - text.length,
     start = Math.max(base, Math.min(total, from));
@@ -292,19 +302,44 @@ function slice(text: string, total: number, from: number, limit: number) {
   return { text: text.slice(start - base, end - base), end, lost: from < base };
 }
 export function page(r: ReturnType<typeof read>, p: Position) {
-  const limit = p.limit ?? 16384;
+  const limit = p.limit ?? defaultLimit;
+  function clip(text: string, total: number, from: number) {
+    const first = slice(text, total, from, p.mode === "summary" ? 0 : limit);
+    if ((p.mode !== "tail" && p.mode !== "head_tail") || first.end === total)
+      return { ...first, tailStart: undefined };
+    const head = slice(
+      text,
+      total,
+      from,
+      p.mode === "tail" ? 0 : Math.floor(limit / 2),
+    );
+    let tailStart = total - limit + head.text.length;
+    if (/[\uDC00-\uDFFF]/.test(text.charAt(tailStart - total + text.length)))
+      tailStart++;
+    return {
+      ...head,
+      text: head.text + text.slice(tailStart - total + text.length),
+      tailStart,
+    };
+  }
   const total = r.cursor ?? 0,
     stderrTotal = r.stderrCursor ?? r.stderr?.length ?? 0;
-  const out = slice(r.stdout ?? "", total, p.cursor ?? 0, limit);
-  const err = slice(r.stderr ?? "", stderrTotal, p.stderrCursor ?? 0, limit);
+  const out = clip(r.stdout ?? "", total, p.cursor ?? 0);
+  const err = clip(r.stderr ?? "", stderrTotal, p.stderrCursor ?? 0);
   return {
     ...r,
     stdout: out.text,
+    tailStart: out.tailStart,
+    stderrTailStart: err.tailStart,
     stderr: err.text,
     cursor: out.end,
     stderrCursor: err.end,
     total,
     stderrTotal,
+    cropped:
+      p.mode !== undefined &&
+      p.mode !== "full" &&
+      (out.end < total || err.end < stderrTotal),
     hasMore: out.end < total || err.end < stderrTotal,
     truncated: out.lost || err.lost,
   };
@@ -313,7 +348,7 @@ export function waitFor(
   s: Session,
   ms: number,
   signal?: AbortSignal,
-  match?: string,
+  match?: string | RegExp | null,
   cursor = 0,
 ) {
   signal?.throwIfAborted();
@@ -335,15 +370,16 @@ export function waitFor(
     }
     let next = cursor;
     function check() {
-      if (!match) {
+      if (match === undefined) {
         if (s.kind === "session" && s.total > cursor) return finish("matched");
-      } else {
+      } else if (match !== null) {
         // 增量扫描：只扫 [next, total) 与其 match.length-1 的重叠尾巴，
         // 失败后把 next 推进到 total-match.length+1，下次只扫新增部分。
         // 扫描下限钳到逻辑保留窗口起点，与旧实现只搜保留文本一致。
         const from = Math.max(next, s.total - retainedLen(s.outBuf), cursor);
         if (bufIncludesFrom(s, from, match)) return finish("matched");
-        next = Math.max(cursor, s.total - match.length + 1);
+        const width = typeof match === "string" ? match.length : 64;
+        next = Math.max(cursor, s.total - width + 1);
       }
       if (s.state !== "running") finish("finished");
     }
@@ -354,7 +390,11 @@ export function waitFor(
 }
 // 只提取 [fromTotal, total) 这段窗口：从末尾分段向前收集，长度为重叠+新增，
 // 不 join 整个保留窗口。match 跨越分段边界时靠重叠尾巴覆盖。
-function bufIncludesFrom(s: Session, fromTotal: number, match: string) {
+function bufIncludesFrom(
+  s: Session,
+  fromTotal: number,
+  match: string | RegExp,
+) {
   // fromTotal 按逻辑总量计；物理分段可能比保留窗口长，下限钳到保留起点后换算物理偏移。
   const retainedBase = s.total - retainedLen(s.outBuf);
   const clamped = Math.max(fromTotal, retainedBase);
@@ -364,7 +404,8 @@ function bufIncludesFrom(s: Session, fromTotal: number, match: string) {
   let text = "";
   for (let i = s.outBuf.parts.length - 1; i >= 0 && text.length < need; i--)
     text = s.outBuf.parts[i]! + text;
-  return text.slice(text.length - need).includes(match);
+  const tail = text.slice(text.length - need);
+  return typeof match === "string" ? tail.includes(match) : match.test(tail);
 }
 const opening = new Map<string, number>();
 export async function start(
@@ -374,7 +415,8 @@ export async function start(
   command: string,
   timeout: number,
   signal?: AbortSignal,
-  limit = 16384,
+  limit = defaultLimit,
+  mode?: OutputMode,
 ) {
   const device = target(actor, host);
   const count = opening.get(actor) ?? 0;
@@ -458,7 +500,7 @@ export async function start(
       s.signal = sig;
     });
     ch.on("error", () => {
-      s.state = "unknown";
+      if (s.state === "running") s.state = "unknown";
     });
     ch.once("close", (code?: number) => {
       if (typeof code === "number") s.code = code;
@@ -469,29 +511,38 @@ export async function start(
           s.code === null ? "unknown" : s.code === 0 ? "succeeded" : "failed";
       s.last = Date.now();
       if (kind === "job")
-        jobPutFinal.run(
-          s.id,
-          actor,
-          s.last,
-          JSON.stringify({ ...read(s), tracked }),
-        );
-      if (kind === "job") sessions.delete(s.id);
+        try {
+          jobPutFinal.run(
+            s.id,
+            actor,
+            s.last,
+            JSON.stringify({ ...read(s), tracked }),
+          );
+          sessions.delete(s.id);
+        } catch {
+          console.error("任务结果落盘失败", s.id);
+        }
       for (const notify of s.changed) notify();
       resolve();
     });
   });
   if (kind === "job")
-    jobPutStart.run(
-      s.id,
-      actor,
-      s.last,
-      JSON.stringify({ ...view(s), tracked, state: "unknown" }),
-    );
+    try {
+      jobPutStart.run(
+        s.id,
+        actor,
+        s.last,
+        JSON.stringify({ ...view(s), tracked, state: "unknown" }),
+      );
+    } catch {
+      cancel(s);
+      throw Error("任务记录写入失败，请核实远端状态");
+    }
   if (kind === "exec") {
     signal?.addEventListener("abort", stop);
     if (signal?.aborted) stop();
     await finished;
-    const result = page(read(s), { limit });
+    const result = page(read(s), { limit, mode });
     if (!result.hasMore || !sessions.has(id)) sessions.delete(id);
     else {
       const cached = [...sessions.values()].filter(
@@ -506,7 +557,7 @@ export async function start(
 db.run(
   "create table if not exists jobs(id text primary key,actor text,t integer,v text)",
 );
-db.run("update jobs set actor='mcp' where actor not in ('','mcp')");
+
 const jobPutFinal = db.prepare("insert or replace into jobs values(?,?,?,?)");
 const jobPutStart = db.prepare("insert into jobs values(?,?,?,?)");
 const jobById = db.prepare(
@@ -661,6 +712,7 @@ export async function write(
   data: Buffer,
   version?: string,
 ) {
+  if (data.length > 8388608) throw Error("编辑结果超过 8 MiB");
   let backup: string | undefined,
     mode = 0o600,
     owner: import("ssh2").Stats | undefined;
@@ -677,8 +729,10 @@ export async function write(
       f.writeFile(backup!, before, { flag: "wx", mode: 0o600 }, done),
     );
   }
-  await cb<void>((done) => f.writeFile(tmp, data, { flag: "wx", mode }, done));
   try {
+    await cb<void>((done) =>
+      f.writeFile(tmp, data, { flag: "wx", mode }, done),
+    );
     if (owner) {
       const st = await cb<import("ssh2").Stats>((done) => f.stat(tmp, done));
       if (st.uid !== owner.uid || st.gid !== owner.gid)
@@ -695,8 +749,11 @@ export async function write(
   } catch (e) {
     try {
       await cb<void>((done) => f.unlink(tmp, done));
-    } catch {
-      // 临时文件可能已不存在
+    } catch (cleanup) {
+      if ((cleanup as { code?: number }).code !== 2)
+        throw new AggregateError([e, cleanup], "写入失败，临时文件清理失败", {
+          cause: cleanup,
+        });
     }
     throw e;
   }

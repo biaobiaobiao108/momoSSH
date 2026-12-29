@@ -7,7 +7,8 @@ services:
     environment:
       PUBLIC_URL: ${PUBLIC_URL:?required}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?required}
-      MCP_TOKEN: ${MCP_TOKEN:?required}
+      MCP_TOKEN: ${MCP_TOKEN:-}
+      MCP_CLIENTS: ${MCP_CLIENTS:-}
     volumes:
       - data:/data
     secrets:
