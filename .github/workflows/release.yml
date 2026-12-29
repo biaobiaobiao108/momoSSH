@@ -54,6 +54,7 @@ jobs:
           docker run -d --name momo-smoke \
             -e PUBLIC_URL=http://127.0.0.1:13030 \
             -e ADMIN_PASSWORD=ci-only-password-0000000000 \
+            -e MCP_TOKEN=ci-only-mcp-token-00000000000000 \
             -v /tmp/momo-smoke/secret.key:/run/secrets/master:ro \
             -p 127.0.0.1:13030:3000 \
             momo-ssh:smoke

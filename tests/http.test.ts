@@ -5,7 +5,8 @@ test("admin and MCP lifecycle", async () => {
   const dir = mkdtempSync("/tmp/momo-http-");
   writeFileSync(dir + "/key", randomBytes(32).toString("hex"));
   const origin = "http://127.0.0.1:36794",
-    password = randomBytes(16).toString("hex");
+    password = randomBytes(16).toString("hex"),
+    mcpToken = randomBytes(32).toString("hex");
   const child = Bun.spawn(["bun", "server/index.ts"], {
     env: {
       ...process.env,
@@ -14,6 +15,7 @@ test("admin and MCP lifecycle", async () => {
       DATA_DIR: dir,
       KEY_FILE: dir + "/key",
       ADMIN_PASSWORD: password,
+      MCP_TOKEN: mcpToken,
     },
     stdout: "pipe",
   });
@@ -50,9 +52,10 @@ test("admin and MCP lifecycle", async () => {
     };
     expect((await post("host", host)).status).toBe(200);
     expect(await (await post("state", {})).text()).not.toContain(secret);
-    const { url } = (await (
-      await post("grant", { id: "dot", hosts: ["test"] })
-    ).json()) as { url: string };
+    const url = origin + "/mcp/" + mcpToken;
+    expect((await post("mcp/wrong-token-value-0000000000", {})).status).toBe(
+      401,
+    );
     cookie = "";
     const rpc = (method: string, params: unknown = {}) =>
       post(url.slice(origin.length + 1), {
@@ -75,7 +78,7 @@ test("admin and MCP lifecycle", async () => {
     const list = await (await rpc("tools/list")).text();
     expect(list).toContain("exec_command");
     expect(list).toContain('"title":"执行命令"');
-    expect(list).toContain("授权设备别名，先用 list_hosts 查询");
+    expect(list).toContain("设备别名，先用 list_hosts 查询");
     expect(list).toContain('"additionalProperties":false');
     expect(
       await (
@@ -100,9 +103,8 @@ test("admin and MCP lifecycle", async () => {
     expect(
       (await post("host", { ...host, username: "different" })).status,
     ).toBe(200);
-    expect(await call("get_host", { host: "test" })).toContain("未授权");
-    await post("remove", { kind: "grant", id: "dot" });
-    expect((await rpc("tools/list")).status).toBe(401);
+    expect(await call("get_host", { host: "test" })).toContain("test");
+    expect((await post("state", {})).status).toBe(200);
   } finally {
     child.kill();
     await child.exited;

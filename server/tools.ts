@@ -3,7 +3,7 @@ import { readRange, range, chunk } from "./transfer";
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { pipeline } from "node:stream/promises";
-import { allowed, audit, db, hash, name, grants } from "./store";
+import { allowed, audit, db, hash, name } from "./store";
 import packageJson from "../package.json";
 import {
   connect,
@@ -26,7 +26,7 @@ import {
 const str = z.string(),
   path = str.min(1),
   host = {
-    host: name.describe("授权设备别名，先用 list_hosts 查询"),
+    host: name.describe("设备别名，先用 list_hosts 查询"),
   },
   id = {
     id: z.string().min(1).max(128).describe("会话、任务或命令结果 ID"),
@@ -108,13 +108,11 @@ export const MCP_INSTRUCTIONS = [
   "命令。exec_command 同步执行并返回 stdout、stderr、exitCode；hasMore=true 时用 read_output 带 id、cursor、stderrCursor 续读。可能超过反代读超时（默认 nginx 示例 3600 秒）时改用 start_job，再用 get_job 与 read_job_log 查状态和日志。exec_batch 对多台设备独立执行，任一设备未授权时整批拒绝。",
   "终端。open_session 新建 PTY，write_session 输入并可等待 match，read_session 读输出，screen_session 看屏幕；Web 端正在操作同一会话时拒绝写入。服务端重启后落盘的后台任务只能查状态与日志，不能再停止，远端脱离会话的进程可能继续运行。",
   "文件。read_file 按字节分页，完整读取才返回 version，后续 write_file、edit_file、restore_file 必须带该 version 校验，冲突时先重读再决定是否重试。无 version 的 write_file 只新建，大文件用 read_chunk 与 upload_chunk 分块（base64）。",
-  "从 structuredContent 读取结果：成功看 stdout、stderr、exitCode、state 或各列表字段（hosts、sessions、jobs、entries、results），失败看 isError 与 error.code。错误码：INVALID_ARGUMENT 参数错误，UNAUTHORIZED 授权失效，HOST_NOT_AUTHORIZED 设备未授权或已停用，NOT_FOUND 对象不存在，VERSION_CONFLICT 文件版本或匹配冲突，FILE_EXISTS 目标已存在，JUMP_NOT_AUTHORIZED 跳板未授权。",
+  "从 structuredContent 读取结果：成功看 stdout、stderr、exitCode、state 或各列表字段（hosts、sessions、jobs、entries、results），失败看 isError 与 error.code。错误码：INVALID_ARGUMENT 参数错误，HOST_NOT_AUTHORIZED 设备未授权或已停用，NOT_FOUND 对象不存在，VERSION_CONFLICT 文件版本或匹配冲突，FILE_EXISTS 目标已存在。",
 ].join("\n\n");
 function errorCode(e: unknown): string {
   if (e instanceof z.ZodError) return "INVALID_ARGUMENT";
   const m = e instanceof Error ? e.message : "";
-  if (/授权已失效/.test(m)) return "UNAUTHORIZED";
-  if (/跳板未授权/.test(m)) return "JUMP_NOT_AUTHORIZED";
   if (/跳板不可用|跳板循环/.test(m)) return "JUMP_UNAVAILABLE";
   if (/设备未授权或已停用/.test(m)) return "HOST_NOT_AUTHORIZED";
   if (/不存在或已过期|会话不存在|任务不存在/.test(m)) return "NOT_FOUND";
@@ -172,8 +170,7 @@ function register(server?: McpServer, actor = "") {
           : "id" in p
             ? sessions.get(String(p.id))?.host || ""
             : "";
-      const who = a ? grants().find((g) => g.digest === a)?.id : "Web";
-      if (!who) throw Error("授权已失效");
+      const who = a ? "MCP" : "Web";
       const label = key === "exec_batch" && "hosts" in p ? String(p.hosts) : h;
       audit(who, label, key, "started");
       try {
@@ -230,11 +227,11 @@ function register(server?: McpServer, actor = "") {
   tool(
     "list_hosts",
     "列出设备",
-    "列出本授权可用的设备（别名、系统、分组、用户名、是否启用）。host 参数传这里返回的 id，先调用本工具确认。",
+    "列出全部已启用设备（别名、系统、分组、用户名、是否启用）。host 参数传这里返回的 id，先调用本工具确认。",
     {},
     true,
-    (a) =>
-      allowed(a).map(({ id, os, group, username, enabled }) => ({
+    () =>
+      allowed().map(({ id, os, group, username, enabled }) => ({
         id,
         os,
         group,
@@ -368,7 +365,7 @@ function register(server?: McpServer, actor = "") {
     }
     const job = kind === "job";
     function history(a: string) {
-      const visible = new Set(allowed(a).map((h) => h.id));
+      const visible = new Set(allowed().map((h) => h.id));
       return db
         .query<{ v: string }, [string]>(
           "select json_remove(v,'$.stdout','$.stderr') as v from jobs where actor=?1 or ?1='' order by t desc limit 50",

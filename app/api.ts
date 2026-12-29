@@ -15,7 +15,6 @@ export type Host = {
 export type State = {
   hosts: Host[];
   keys: string[];
-  tokens: { id: string; hosts: string[] }[];
   audit: {
     t: number;
     actor: string;

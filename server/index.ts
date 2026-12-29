@@ -1,9 +1,6 @@
 import {
   allowed,
   db,
-  grant,
-  grants,
-  hash,
   host,
   hosts,
   keys,
@@ -14,6 +11,7 @@ import {
   token,
   audit,
 } from "./store";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { invoke, mcp, message } from "./tools";
 import { connect, reset, sessions, resize } from "./ssh";
 import { z } from "zod";
@@ -21,8 +19,16 @@ const origin = new URL(process.env.PUBLIC_URL || "http://localhost:3000")
   .origin;
 const password = process.env.ADMIN_PASSWORD;
 if (!password || password.length < 16) throw Error("ADMIN_PASSWORD 至少 16 位");
+const mcpToken = process.env.MCP_TOKEN || "";
+if (mcpToken.length < 32) throw Error("MCP_TOKEN 至少 32 位");
+delete process.env.MCP_TOKEN;
 const digest = await Bun.password.hash(password);
 delete process.env.ADMIN_PASSWORD;
+function tokenOk(supplied: string) {
+  const a = createHash("sha256").update(supplied).digest();
+  const b = createHash("sha256").update(mcpToken).digest();
+  return timingSafeEqual(a, b);
+}
 const logins = new Map<string, number>();
 const buckets = new Map<string, { count: number; reset: number }>();
 function limited(key: string, max: number) {
@@ -58,8 +64,8 @@ const cookie = (id: string) => ({
     "; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200" +
     (origin.startsWith("https:") ? "; Secure" : ""),
 });
-const handlers = new Map<string, ReturnType<typeof mcp>>();
 const writers = new Set<string>();
+const handler = mcp("mcp", origin);
 const app = Bun.serve<{ id: string; login: string }>({
   port: Number(process.env.PORT || 3000),
   maxRequestBodySize: 16 * 1024 * 1024,
@@ -71,14 +77,8 @@ const app = Bun.serve<{ id: string; login: string }>({
       if (req.headers.has("origin") && req.headers.get("origin") !== origin)
         return reply({ error: "Origin" }, 403);
       if (path.startsWith("/mcp/")) {
-        const actor = hash(path.slice(5));
-        if (limited("mcp:" + actor, 600)) return reply({}, 429);
-        if (!grants().some((g) => g.digest === actor)) return reply({}, 401);
-        let handler = handlers.get(actor);
-        if (!handler) {
-          handler = mcp(actor, origin);
-          handlers.set(actor, handler);
-        }
+        if (limited("mcp", 600)) return reply({}, 429);
+        if (!tokenOk(path.slice(5))) return reply({}, 401);
         return await handler.fetch(req);
       }
       if (
@@ -148,9 +148,8 @@ const app = Bun.serve<{ id: string; login: string }>({
       }
       if (op === "state")
         return reply({
-          hosts: allowed(""),
+          hosts: allowed(),
           keys: keys(),
-          tokens: grants().map(({ id, hosts }) => ({ id, hosts })),
           audit: db
             .query("select * from audit order by rowid desc limit 200")
             .all(),
@@ -167,10 +166,9 @@ const app = Bun.serve<{ id: string; login: string }>({
         }
         return reply({ fingerprint });
       }
-      if (["host", "key", "grant", "remove"].includes(op)) {
+      if (["host", "key", "remove"].includes(op)) {
         try {
           const id = name.parse(p.id);
-          let url: string | undefined;
           if (op === "key") {
             await saveKey(p);
             reset();
@@ -192,52 +190,23 @@ const app = Bun.serve<{ id: string; login: string }>({
                 ] as const
               ).some((k) => prior[k] !== h[k])
             ) {
-              for (const g of grants())
-                if (g.hosts.includes(id))
-                  put("grant", {
-                    ...g,
-                    hosts: g.hosts.filter((i) => i !== id),
-                  });
-              audit("Web", id, "identity_changed", "grants_removed");
+              audit("Web", id, "identity_changed", "sessions_reset");
             }
             put("host", h);
             reset();
           }
-          if (op === "grant") {
-            const raw = token();
-            const g = grant.parse({ ...p, digest: hash(raw) });
-            g.hosts.forEach((i) => {
-              if (!hosts().some((h) => h.id === i)) throw Error("设备不存在");
-            });
-            const old = grants().find((x) => x.id === id);
-            if (old) {
-              reset(old.digest);
-              handlers.delete(old.digest);
-            }
-            put("grant", g);
-            url = origin + "/mcp/" + raw;
-          }
           if (op === "remove") {
-            const k = z.enum(["key", "host", "grant"]).parse(p.kind);
+            const k = z.enum(["key", "host"]).parse(p.kind);
             if (
               (k === "key" && hosts().some((h) => h.credential === id)) ||
               (k === "host" && hosts().some((h) => h.jump === id))
             )
               throw Error("仍被设备引用");
-            if (k === "host")
-              for (const g of grants())
-                put("grant", { ...g, hosts: g.hosts.filter((i) => i !== id) });
-            if (k === "grant") {
-              const g = grants().find((g) => g.id === id);
-              if (g) {
-                reset(g.digest);
-                handlers.delete(g.digest);
-              }
-            } else reset();
+            reset();
             remove(k, id);
           }
           audit("Web", id, op, "ok");
-          return reply({ url });
+          return reply({});
         } catch (e) {
           audit("Web", typeof p.id === "string" ? p.id : op, op, "error");
           throw e;

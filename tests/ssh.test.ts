@@ -75,7 +75,7 @@ test("pinned SSH exec and terminal", async () => {
     connect("", { ...h, fingerprint: "SHA256:" + "a".repeat(43) }),
   ).rejects.toThrow();
   store.put("host", h);
-  expect(store.allowed("bad")).toHaveLength(0);
+  expect(store.allowed()).toHaveLength(1);
   const r = await start("", "local", "exec", "demo", 1500);
   expect(r).toMatchObject({ stdout: "hello", stderr: "warning", exitCode: 3 });
   expect(await start("", "local", "exec", "wait", 100)).toMatchObject({
@@ -90,8 +90,7 @@ test("pinned SSH exec and terminal", async () => {
     "echo",
   );
   const { invoke, mcp } = await import("../server/tools");
-  const actor = store.hash("test-client");
-  store.put("grant", { id: "test-client", hosts: ["local"], digest: actor });
+  const actor = "mcp";
   const handler = mcp(actor, "http://localhost");
   async function call(name: string, args: unknown) {
     const response = await handler.fetch(
@@ -194,15 +193,15 @@ test("pinned SSH exec and terminal", async () => {
   await expect(invoke("stop_job", { id: "0".repeat(64) })).rejects.toThrow(
     "任务不存在",
   );
-  // 跳板未授权时拒绝建连
-  store.put("host", { ...h, id: "other" });
+  // 跳板已停用时拒绝建连
+  store.put("host", { ...h, id: "other", enabled: false });
   store.put("host", { ...h, id: "via", jump: "other" });
   await expect(
     connect(
       actor,
       store.hosts().find((x) => x.id === "via")!,
     ),
-  ).rejects.toThrow("跳板未授权");
+  ).rejects.toThrow("跳板不可用");
   const client = await connect("", h);
   reapIdle(Date.now() + 400000);
   expect(await connect("", h)).toBe(client);

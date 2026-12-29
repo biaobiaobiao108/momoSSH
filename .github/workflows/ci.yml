@@ -29,6 +29,7 @@ jobs:
           PORT: "3000"
           PUBLIC_URL: http://localhost:3000
           ADMIN_PASSWORD: ci-only-password-0000000000
+          MCP_TOKEN: ci-only-mcp-token-00000000000000
         run: |
           mkdir -p /tmp/momo-ci/data
           openssl rand -hex 32 > /tmp/momo-ci/key

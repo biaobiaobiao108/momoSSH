@@ -6,7 +6,6 @@ import {
   Folder,
   Activity,
   KeyRound,
-  Plug,
   History,
   Settings,
   Search,
@@ -40,7 +39,6 @@ const pages = {
   文件: Folder,
   后台任务: Activity,
   凭据: KeyRound,
-  "MCP 授权": Plug,
   审计记录: History,
   设置: Settings,
 };
@@ -103,7 +101,6 @@ function App() {
     [panel, setPanel] = useState(""),
     [edit, setEdit] = useState<Partial<Host>>({}),
     [query, setQuery] = useState(""),
-    [url, setUrl] = useState(""),
     [secret, setSecret] = useState(false),
     [collapsed, setCollapsed] = useState(false),
     [mobile, setMobile] = useState(false),
@@ -317,14 +314,13 @@ function App() {
     if (busy === "save" || busy === "probe") return;
     if (changed.current && !(await ask("放弃未保存的修改？"))) return;
     changed.current = false;
-    setUrl("");
     setPanel("");
     setSecret(false);
     setQuery("");
   }
   async function remove(kind: string, id: string) {
     if (kind === "host" && !(await leave())) return;
-    if (await ask((kind === "grant" ? "撤销授权 " : "删除 ") + id + "？")) {
+    if (await ask("删除 " + id + "？")) {
       await api("remove", { kind, id });
       if (kind === "host" && host === id) setHost("");
       await reload();
@@ -338,7 +334,6 @@ function App() {
       ...v,
       port: Number(v.port || 22),
       jump: v.jump || undefined,
-      hosts: fd.getAll("hosts"),
       enabled: fd.has("enabled"),
       privateKey: v.privateKey || undefined,
       password: v.password || undefined,
@@ -353,34 +348,15 @@ function App() {
       const idValue = new FormData(f).get("id");
       const id = typeof idValue === "string" ? idValue : "";
       if (op === "host" && visited.includes(id) && !(await leave())) return;
-      if (op === "grant" && !new FormData(f).has("hosts"))
-        throw Error("请选择设备");
       if (
         ((op === "key" && state?.keys.includes(id)) ||
-          (op === "grant" && state?.tokens.some((t) => t.id === id)) ||
           (op === "host" && !edit.id && hosts.some((h) => h.id === id))) &&
         !(await ask("替换现有配置 " + id + "？"))
       )
         return;
-      if (
-        op === "grant" &&
-        query &&
-        !(await ask(
-          "授权以下全部设备？",
-          undefined,
-          ["授权"],
-          <p>
-            {new FormData(f)
-              .getAll("hosts")
-              .map((v) => (typeof v === "string" ? v : ""))
-              .join("、")}
-          </p>,
-        ))
-      )
-        return;
       setBusy("save");
       try {
-        const r = await api<{ url?: string }>(op, values(f));
+        await api(op, values(f));
         changed.current = false;
         setPanel("");
         setSecret(false);
@@ -389,8 +365,7 @@ function App() {
           setHost(id);
           visit((old) => old.filter((x) => x !== id));
         }
-        if (r.url) setUrl(r.url);
-        else toast("已保存");
+        toast("已保存");
         await reload();
         if (op === "key" && page === home) {
           setEdit({});
@@ -544,18 +519,6 @@ function App() {
             <button className="primary" onClick={() => setPanel("添加凭据")}>
               <Plus />
               添加凭据
-            </button>
-          )}
-          {page === "MCP 授权" && (
-            <button
-              className="primary"
-              onClick={() => {
-                setQuery("");
-                setPanel("新建授权");
-              }}
-            >
-              <Plus />
-              新建授权
             </button>
           )}
         </header>
@@ -873,30 +836,6 @@ function App() {
             )}
           </section>
         )}
-        {page === "MCP 授权" && (
-          <section>
-            {state.tokens.map((t) => (
-              <article key={t.id}>
-                <Plug />
-                {t.id}
-                <small>{t.hosts.join("、")}</small>
-                <i />
-                <button
-                  className="danger"
-                  onClick={() => remove("grant", t.id)}
-                >
-                  撤销
-                </button>
-              </article>
-            ))}
-            {!state.tokens.length && (
-              <div className="empty">
-                <Plug />
-                尚未授权客户端
-              </div>
-            )}
-          </section>
-        )}
         {page === "设置" && (
           <section>
             <h3>外观</h3>
@@ -1056,46 +995,6 @@ function App() {
                     加密保存
                   </button>
                 </form>
-              ) : panel === "新建授权" ? (
-                <form onSubmit={submit("grant")}>
-                  <label>
-                    客户端名称
-                    <input name="id" required />
-                  </label>
-                  长期授权完整 Shell{picker}
-                  {Object.entries(groups).map(([g, l]) => (
-                    <fieldset key={g}>
-                      <legend>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            const items = Array.from(
-                              e.currentTarget
-                                .closest("fieldset")!
-                                .querySelectorAll<HTMLInputElement>(
-                                  "label:not([hidden]) input",
-                                ),
-                            );
-                            changed.current = true;
-                            const all = items.every((x) => x.checked);
-                            items.forEach((x) => (x.checked = !all));
-                          }}
-                        >
-                          {g} · 全选 / 取消
-                        </button>
-                      </legend>
-                      {l?.map((h) => (
-                        <label key={h.id} hidden={!filtered.includes(h)}>
-                          <input type="checkbox" name="hosts" value={h.id} />
-                          {h.id}
-                        </label>
-                      ))}
-                    </fieldset>
-                  ))}
-                  <button className="primary" disabled={!!busy}>
-                    生成长期授权链接
-                  </button>
-                </form>
               ) : (
                 <form key={edit.id || "new"} onSubmit={submit("host")}>
                   <h3>基本信息</h3>
@@ -1198,15 +1097,6 @@ function App() {
               )}
             </div>
           )}
-        </Modal>
-      )}
-      {url && (
-        <Modal title="授权链接仅显示一次" close={close}>
-          <input readOnly value={url} onFocus={(e) => e.target.select()} />
-          <button className="primary" onClick={() => copy(url)}>
-            <Copy />
-            复制链接
-          </button>
         </Modal>
       )}
     </div>

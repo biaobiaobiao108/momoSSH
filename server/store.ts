@@ -38,11 +38,6 @@ export const host = z.object({
   enabled: z.boolean().default(true),
   notes: z.string().default(""),
 });
-export const grant = z.object({
-  id: name,
-  hosts: z.array(name),
-  digest: z.string(),
-});
 export const credential = z
   .object({
     id: name,
@@ -125,9 +120,8 @@ export function audit(
   ]);
 }
 export const hosts = () => list("host", host);
-export const grants = () => list("grant", grant);
-export function allowed(actor: string) {
-  if (actor === "") return hosts();
-  const ids = grants().find((g) => g.digest === actor)?.hosts;
-  return hosts().filter((h) => h.enabled && ids?.includes(h.id));
+// 旧版按客户端授权的记录在此清除；任务表只保留 Web 与单一 MCP 两个身份的历史
+db.run("delete from records where k='grant'");
+export function allowed() {
+  return hosts().filter((h) => h.enabled);
 }

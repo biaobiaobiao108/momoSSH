@@ -85,8 +85,6 @@ export function connect(
     if (h.jump) {
       const jump = hosts().find((x) => x.enabled && x.id === h.jump);
       if (!jump) throw Error("跳板不可用");
-      if (actor && !allowed(actor).some((x) => x.id === jump.id))
-        throw Error("跳板未授权");
       const c = await connect(actor, jump, undefined, [...seen, h.id]);
       sock = await channel<ClientChannel>(c, (done) =>
         c.forwardOut("127.0.0.1", 0, h.address, h.port, done),
@@ -140,7 +138,7 @@ export function connect(
   return p;
 }
 export function target(actor: string, id: string) {
-  const h = allowed(actor).find((x) => x.enabled && x.id === id);
+  const h = allowed().find((x) => x.id === id);
   if (!h) throw Error("设备未授权或已停用");
   return h;
 }
@@ -402,6 +400,7 @@ export async function start(
 db.run(
   "create table if not exists jobs(id text primary key,actor text,t integer,v text)",
 );
+db.run("update jobs set actor='mcp' where actor not in ('','mcp')");
 export async function recover(actor: string, id: string) {
   const row = db
     .query<{ v: string }, [string, string]>(
