@@ -70,8 +70,13 @@ test("admin and MCP lifecycle", async () => {
     ).text();
     expect(init).toContain(origin + "/icon-192.png");
     expect(init).not.toContain(url);
+    expect(init).toContain("MoMo SSH 管理授权设备");
+    expect(init).toContain("HOST_NOT_AUTHORIZED");
     const list = await (await rpc("tools/list")).text();
     expect(list).toContain("exec_command");
+    expect(list).toContain('"title":"执行命令"');
+    expect(list).toContain("授权设备别名，先用 list_hosts 查询");
+    expect(list).toContain('"additionalProperties":false');
     expect(
       await (
         await rpc("tools/call", { name: "list_hosts", arguments: {} })
@@ -85,6 +90,12 @@ test("admin and MCP lifecycle", async () => {
     expect(
       await call("exec_command", { host: "missing", command: "demo" }),
     ).toContain("未授权");
+    const errBody = await call("exec_command", {
+      host: "missing",
+      command: "demo",
+    });
+    expect(errBody).toContain('"code":"HOST_NOT_AUTHORIZED"');
+    expect(errBody).toContain('"ok":false');
     cookie = login.headers.get("set-cookie")!.split(";")[0] ?? "";
     expect(
       (await post("host", { ...host, username: "different" })).status,

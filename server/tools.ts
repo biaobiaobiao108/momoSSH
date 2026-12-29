@@ -24,23 +24,108 @@ import {
 } from "./ssh";
 const str = z.string(),
   path = str.min(1),
-  host = { host: name },
-  id = { id: str },
-  limit = z.number().int().min(2).max(32768).optional(),
+  host = {
+    host: name.describe("授权设备别名，先用 list_hosts 查询"),
+  },
+  id = {
+    id: z.string().min(1).max(128).describe("会话、任务或命令结果 ID"),
+  },
+  limit = z
+    .number()
+    .int()
+    .min(2)
+    .max(32768)
+    .optional()
+    .describe("每个输出流最多返回的 UTF-16 代码单元数，默认 4096"),
   // idleTimeout 已关闭，等待上限只受 MCP 客户端与反代超时约束
-  waitMs = z.number().int().min(0).max(60000).optional(),
+  waitMs = z
+    .number()
+    .int()
+    .min(0)
+    .max(60000)
+    .optional()
+    .describe("等待结束或匹配新输出的毫秒数，默认按工具而定；超时不停止任务"),
   cmd = {
     ...host,
-    command: path,
-    cwd: path.optional(),
-    env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), str).optional(),
+    command: z
+      .string()
+      .min(1)
+      .describe(
+        "Shell 命令；设备为 Windows/PowerShell 时直接写 PowerShell 命令",
+      ),
+    cwd: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("工作目录，仅 POSIX 设备；切换失败则命令不执行"),
+    env: z
+      .record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), str)
+      .optional()
+      .describe("环境变量，变量名须为合法 Shell 标识符"),
     // exec_command 同步等待，超过反代 proxy_read_timeout 时走 start_job
-    timeoutMs: z.number().int().min(100).max(86400000).optional(),
+    timeoutMs: z
+      .number()
+      .int()
+      .min(100)
+      .max(86400000)
+      .optional()
+      .describe(
+        "同步等待上限毫秒数，默认 30000；可能超过反代超时时改用 start_job",
+      ),
   },
-  file = { ...host, path },
-  version = str.length(64),
-  cursor = z.number().int().nonnegative().optional(),
-  position = { cursor, stderrCursor: cursor, limit };
+  file = {
+    ...host,
+    path: z
+      .string()
+      .min(1)
+      .max(4096)
+      .describe("远端文件或目录路径；相对路径以登录账户主目录为基准"),
+  },
+  version = z
+    .string()
+    .length(64)
+    .describe(
+      "文件内容 SHA-256 十六进制摘要，来自 read_file 完整读取的 version",
+    ),
+  position = {
+    cursor: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe("stdout 续读游标，传上次返回的 cursor；缺省从头读"),
+    stderrCursor: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe("stderr 续读游标，传上次返回的 stderrCursor"),
+    limit,
+  };
+export const MCP_INSTRUCTIONS = [
+  "MoMo SSH 管理授权设备上的 Shell 命令、交互终端、后台任务和文件。先用 list_hosts 确认设备别名，其余工具的 host 参数都传该别名。",
+  "命令。exec_command 同步执行并返回 stdout、stderr、exitCode；hasMore=true 时用 read_output 带 id、cursor、stderrCursor 续读。可能超过反代读超时（默认 nginx 示例 3600 秒）时改用 start_job，再用 get_job 与 read_job_log 查状态和日志。exec_batch 对多台设备独立执行，任一设备未授权时整批拒绝。",
+  "终端。open_session 新建 PTY，write_session 输入并可等待 match，read_session 读输出，screen_session 看屏幕；Web 端正在操作同一会话时拒绝写入。服务端重启后落盘的后台任务只能查状态与日志，不能再停止，远端脱离会话的进程可能继续运行。",
+  "文件。read_file 按字节分页，完整读取才返回 version，后续 write_file、edit_file、restore_file 必须带该 version 校验，冲突时先重读再决定是否重试。无 version 的 write_file 只新建，大文件用 read_chunk 与 upload_chunk 分块（base64）。",
+  "从 structuredContent 读取结果：成功看 stdout、stderr、exitCode、state 或各列表字段（hosts、sessions、jobs、entries、results），失败看 isError 与 error.code。错误码：INVALID_ARGUMENT 参数错误，UNAUTHORIZED 授权失效，HOST_NOT_AUTHORIZED 设备未授权或已停用，NOT_FOUND 对象不存在，VERSION_CONFLICT 文件版本或匹配冲突，FILE_EXISTS 目标已存在，JUMP_NOT_AUTHORIZED 跳板未授权。",
+].join("\n\n");
+function errorCode(e: unknown): string {
+  if (e instanceof z.ZodError) return "INVALID_ARGUMENT";
+  const m = e instanceof Error ? e.message : "";
+  if (/授权已失效/.test(m)) return "UNAUTHORIZED";
+  if (/跳板未授权/.test(m)) return "JUMP_NOT_AUTHORIZED";
+  if (/跳板不可用|跳板循环/.test(m)) return "JUMP_UNAVAILABLE";
+  if (/设备未授权或已停用/.test(m)) return "HOST_NOT_AUTHORIZED";
+  if (/不存在或已过期|会话不存在|任务不存在/.test(m)) return "NOT_FOUND";
+  if (/版本冲突|版本或匹配数量错误/.test(m)) return "VERSION_CONFLICT";
+  if (/文件已存在/.test(m)) return "FILE_EXISTS";
+  if (/Web 终端正在操作/.test(m)) return "SESSION_BUSY";
+  if (/无法停止/.test(m)) return "NOT_RUNNING";
+  if (/会话数量已达上限/.test(m)) return "LIMIT_EXCEEDED";
+  if (/上传 ID 或偏移量无效|临时文件已更改/.test(m)) return "INVALID_UPLOAD";
+  if (/中止|aborted/i.test(m)) return "ABORTED";
+  return "OPERATION_FAILED";
+}
 function command(
   a: string,
   p: z.infer<ReturnType<typeof z.object<typeof cmd>>>,
@@ -67,6 +152,7 @@ const actions = new Map<string, Handler>();
 function register(server?: McpServer, actor = "") {
   function tool<S extends z.ZodRawShape>(
     key: string,
+    title: string,
     description: string,
     shape: S,
     ro: boolean,
@@ -76,7 +162,7 @@ function register(server?: McpServer, actor = "") {
       signal?: AbortSignal,
     ) => unknown,
   ) {
-    const schema = z.object(shape);
+    const schema = z.object(shape).strict();
     const invoke: Handler = async (a, input, signal) => {
       const p = schema.parse(input);
       const h =
@@ -112,6 +198,7 @@ function register(server?: McpServer, actor = "") {
     server.registerTool(
       key,
       {
+        title,
         description,
         inputSchema: schema,
         annotations: {
@@ -126,35 +213,61 @@ function register(server?: McpServer, actor = "") {
           const result = await invoke(actor, input, extra.mcpReq.signal);
           return toolResult(key, result);
         } catch (e) {
+          const text = message(e);
           return {
             isError: true,
-            content: [{ type: "text" as const, text: message(e) }],
+            structuredContent: {
+              ok: false,
+              error: { code: errorCode(e), message: text },
+            },
+            content: [{ type: "text" as const, text }],
           };
         }
       },
     );
   }
-  tool("list_hosts", "授权设备", {}, true, (a) =>
-    allowed(a).map(({ id, os, group, username, enabled }) => ({
-      id,
-      os,
-      group,
-      username,
-      enabled,
-    })),
+  tool(
+    "list_hosts",
+    "列出设备",
+    "列出本授权可用的设备（别名、系统、分组、用户名、是否启用）。host 参数传这里返回的 id，先调用本工具确认。",
+    {},
+    true,
+    (a) =>
+      allowed(a).map(({ id, os, group, username, enabled }) => ({
+        id,
+        os,
+        group,
+        username,
+        enabled,
+      })),
   );
-  tool("get_host", "查询设备信息", host, true, (a, p) => {
-    const { credential, ...info } = target(a, p.host);
-    return info;
-  });
-  tool("test_connection", "测试 SSH 握手", host, true, async (a, p) => {
-    const t = Date.now();
-    await connect(a, target(a, p.host));
-    return { elapsedMs: Date.now() - t };
-  });
+  tool(
+    "get_host",
+    "查询设备",
+    "查询单台设备完整信息：地址、端口、用户名、系统、分组、跳板与指纹。不返回凭据。",
+    host,
+    true,
+    (a, p) => {
+      const { credential, ...info } = target(a, p.host);
+      return info;
+    },
+  );
+  tool(
+    "test_connection",
+    "测试连接",
+    "测试 SSH 握手与登录并返回耗时毫秒，不执行远端命令。",
+    host,
+    true,
+    async (a, p) => {
+      const t = Date.now();
+      await connect(a, target(a, p.host));
+      return { elapsedMs: Date.now() - t };
+    },
+  );
   tool(
     "exec_command",
-    "执行 Shell，hasMore 时用 read_output",
+    "执行命令",
+    "在指定设备同步执行 Shell 命令并等待结束，返回 stdout、stderr、exitCode 与 state。输出超限时 hasMore=true，用 read_output 带 id 与双游标续读。cwd 与 env 仅 POSIX 设备；Windows/PowerShell 设备直接在命令中设置。可能超过反代读超时的长任务改用 start_job。",
     { ...cmd, limit },
     false,
     (a, p, s) =>
@@ -162,7 +275,8 @@ function register(server?: McpServer, actor = "") {
   );
   tool(
     "read_output",
-    "用 id 和双游标续读命令输出",
+    "续读命令输出",
+    "续读 exec_command 的分页输出：传上次返回的 id、cursor 与 stderrCursor。truncated 表示请求位置之后的内容已被保留窗口淘汰。",
     { ...id, ...position },
     true,
     (a, p) => {
@@ -176,7 +290,8 @@ function register(server?: McpServer, actor = "") {
   );
   tool(
     "exec_batch",
-    "每台按序独立执行 command 或 commands，最多四台并发",
+    "批量执行",
+    "多台设备批量执行：command 为每台执行同一命令，commands 为每台按序执行命令数组，各项互不共享 Shell 状态。最多 4 台并发、合计最多 64 次执行；数组模式结果带 index。stopOnError=true 时某台失败后停止该台后续命令。任一设备未授权时整批拒绝。",
     {
       hosts: z.array(name).min(1).max(32),
       command: path.optional(),
@@ -204,7 +319,12 @@ function register(server?: McpServer, actor = "") {
             if (p.stopOnError && r.state !== "succeeded") break;
           } catch (e) {
             s?.throwIfAborted();
-            rows.push({ host: h, index, error: message(e) });
+            rows.push({
+              host: h,
+              index,
+              error: message(e),
+              code: errorCode(e),
+            });
             if (p.stopOnError) break;
           }
         }
@@ -220,11 +340,21 @@ function register(server?: McpServer, actor = "") {
       return results.flat();
     },
   );
-  tool("open_session", "创建交互终端", host, false, (a, p) =>
-    start(a, p.host, "session", "", 0),
+  tool(
+    "open_session",
+    "打开终端",
+    "新建交互式终端（PTY）并返回会话 ID；随后用 write_session 输入、read_session 读输出。",
+    host,
+    false,
+    (a, p) => start(a, p.host, "session", "", 0),
   );
-  tool("start_job", "运行后台命令", cmd, false, (a, p) =>
-    start(a, p.host, "job", command(a, p), p.timeoutMs ?? 0),
+  tool(
+    "start_job",
+    "启动后台任务",
+    "启动后台任务并立即返回任务 ID，不等待结束；用 get_job 查状态、read_job_log 读日志。",
+    cmd,
+    false,
+    (a, p) => start(a, p.host, "job", command(a, p), p.timeoutMs ?? 0),
   );
   for (const kind of ["session", "job"]) {
     function find(a: string, i: string) {
@@ -246,24 +376,36 @@ function register(server?: McpServer, actor = "") {
         .map((row) => JSON.parse(row.v) as ReturnType<typeof read>)
         .filter((r) => visible.has(r.host));
     }
-    tool("list_" + kind + "s", "列出" + kind, {}, true, (a) => [
-      ...[...sessions.values()]
-        .filter(
-          (s) =>
-            (!a || s.actor === a) &&
-            s.kind === kind &&
-            (job || s.state === "running"),
-        )
-        .map(view),
-      ...(job
-        ? history(a)
-            .filter((r) => !sessions.has(r.id))
-            .map(({ stdout, stderr, ...r }) => r)
-        : []),
-    ]);
+    tool(
+      "list_" + kind + "s",
+      job ? "列出后台任务" : "列出终端会话",
+      job
+        ? "列出任务：本进程运行中的任务与落盘历史（每授权最近 50 条），不含日志正文。"
+        : "列出运行中的终端会话（MCP 与 Web 端）。没有活动会话不代表设备离线。",
+      {},
+      true,
+      (a) => [
+        ...[...sessions.values()]
+          .filter(
+            (s) =>
+              (!a || s.actor === a) &&
+              s.kind === kind &&
+              (job || s.state === "running"),
+          )
+          .map(view),
+        ...(job
+          ? history(a)
+              .filter((r) => !sessions.has(r.id))
+              .map(({ stdout, stderr, ...r }) => r)
+          : []),
+      ],
+    );
     tool(
       job ? "read_job_log" : "read_session",
-      job ? "分页日志，可等待任务结束" : "分页输出，可等待指定文本",
+      job ? "读取任务日志" : "读取终端输出",
+      job
+        ? "分页读取任务日志（stdout 与 stderr 双游标），可带 waitMs 等待结束；等待超时不停止任务。服务重启后的落盘任务只能查状态与日志。"
+        : "读取终端输出；带 match 时等待新输出出现匹配文本（默认等 15000 毫秒），reason 为 matched、timeout 或 finished。",
       {
         ...id,
         ...position,
@@ -302,7 +444,10 @@ function register(server?: McpServer, actor = "") {
     );
     tool(
       job ? "stop_job" : "close_session",
-      "请求停止" + kind,
+      job ? "停止后台任务" : "关闭终端会话",
+      job
+        ? "请求停止后台任务。任务不在当前进程（服务重启后）时拒绝，远端进程可能继续运行。"
+        : "关闭交互终端会话；远端脱离该会话的进程可能继续运行。",
       id,
       false,
       (a, p) => {
@@ -321,7 +466,8 @@ function register(server?: McpServer, actor = "") {
     if (job)
       tool(
         "get_job",
-        "查询或等待任务结束",
+        "查询任务状态",
+        "查询任务状态与退出码，可带 waitMs 等待结束（最长 60000 毫秒，超时不停止任务）。",
         { ...id, waitMs },
         true,
         async (a, p, signal) => {
@@ -335,12 +481,18 @@ function register(server?: McpServer, actor = "") {
         },
       );
     else {
-      tool("screen_session", "终端屏幕和光标", id, true, (a, p) =>
-        snapshot(find(a, p.id)),
+      tool(
+        "screen_session",
+        "读取终端屏幕",
+        "读取终端当前屏幕快照与光标位置。",
+        id,
+        true,
+        (a, p) => snapshot(find(a, p.id)),
       );
       tool(
         "write_session",
-        "输入，回车用 CR",
+        "写入终端",
+        "向终端写入输入，回车用 CR（\r）。带 match 或 waitMs 时等待并返回新输出，reason 为 matched 或 timeout。Web 端正在操作同一会话时拒绝。",
         { ...id, data: str, match: path.max(1024).optional(), waitMs, limit },
         false,
         async (a, p, signal) => {
@@ -372,6 +524,7 @@ function register(server?: McpServer, actor = "") {
       tool(
         "resize_session",
         "调整终端尺寸",
+        "调整终端尺寸：cols 为 1~500，rows 为 1~250。",
         {
           ...id,
           cols: z.number().int().positive(),
@@ -394,28 +547,42 @@ function register(server?: McpServer, actor = "") {
       f.end();
     }
   }
-  tool("list_directory", "列出目录", file, true, (a, p) =>
-    use(a, p.host, (f) => cb((done) => f.readdir(p.path, done))),
+  tool(
+    "list_directory",
+    "列出目录",
+    "列出远端目录项（文件名、mode、size、mtime，mtime 为 Unix 秒）。",
+    file,
+    true,
+    (a, p) => use(a, p.host, (f) => cb((done) => f.readdir(p.path, done))),
   );
-  tool("stat_file", "文件属性", file, true, (a, p) =>
-    use(a, p.host, async (f) => {
-      const s = await cb<import("ssh2").Stats>((done) => f.lstat(p.path, done));
-      return {
-        mode: s.mode,
-        uid: s.uid,
-        gid: s.gid,
-        size: s.size,
-        atime: s.atime,
-        mtime: s.mtime,
-        isFile: s.isFile(),
-        isDirectory: s.isDirectory(),
-        isSymlink: s.isSymbolicLink(),
-      };
-    }),
+  tool(
+    "stat_file",
+    "读取文件属性",
+    "读取路径属性：mode（十进制）、uid、gid、size、atime、mtime（Unix 秒）及 isFile、isDirectory、isSymlink。",
+    file,
+    true,
+    (a, p) =>
+      use(a, p.host, async (f) => {
+        const s = await cb<import("ssh2").Stats>((done) =>
+          f.lstat(p.path, done),
+        );
+        return {
+          mode: s.mode,
+          uid: s.uid,
+          gid: s.gid,
+          size: s.size,
+          atime: s.atime,
+          mtime: s.mtime,
+          isFile: s.isFile(),
+          isDirectory: s.isDirectory(),
+          isSymlink: s.isSymbolicLink(),
+        };
+      }),
   );
   tool(
     "read_file",
-    "按字节读取，完整读取才返回 version",
+    "读取文件",
+    "按字节读取：offset 与 limit 为字节单位，返回 size、下一 offset、mtime。仅从 offset=0 完整读到 EOF 时返回 version（内容 SHA-256），后续写入须带它防冲突。文本默认 UTF-8 并按字符边界回退 offset；二进制任意切片用 base64=true。可编辑上限 8 MiB。",
     {
       ...file,
       offset: z.number().int().nonnegative().default(0),
@@ -450,7 +617,8 @@ function register(server?: McpServer, actor = "") {
   );
   tool(
     "write_file",
-    "覆盖已有文件需 version，无 version 只新建",
+    "写入文件",
+    "写入文件：无 version 时只新建，已存在则拒绝；带 version 时校验摘要一致后覆盖并留下 .bak 备份。base64=true 时 data 按 base64 解码。返回新内容 version 与 backup 路径。",
     {
       ...file,
       data: str,
@@ -470,7 +638,8 @@ function register(server?: McpServer, actor = "") {
   );
   tool(
     "edit_file",
-    "唯一文本替换，默认预览",
+    "替换文件内容",
+    "唯一文本替换：search 须恰好出现一次且 version 与当前内容一致。默认只返回 preview 不落盘，apply=true 才保存并生成备份。",
     {
       ...file,
       version,
@@ -493,7 +662,8 @@ function register(server?: McpServer, actor = "") {
   );
   tool(
     "restore_file",
-    "从远端备份恢复",
+    "恢复备份文件",
+    "用 write_file 或 edit_file 留下的备份覆盖目标文件；须带目标当前内容的 version 校验。成功后返回新备份路径。",
     { ...file, backup: path, version },
     false,
     (a, p) =>
@@ -503,7 +673,8 @@ function register(server?: McpServer, actor = "") {
   );
   tool(
     "manage_file",
-    "文件管理，mode 为十进制权限值",
+    "管理文件",
+    "文件操作：mkdir、unlink、rmdir、rename（需 to）、chmod（需 mode，如 384 表示 0600）、chown（需 uid 与 gid）。",
     {
       ...file,
       op: z.enum(["mkdir", "unlink", "rmdir", "rename", "chmod", "chown"]),
@@ -536,7 +707,8 @@ function register(server?: McpServer, actor = "") {
   );
   tool(
     "read_chunk",
-    "分块读取 base64",
+    "分块读取",
+    "分块读取文件为 base64：offset 与 limit 为字节单位，limit 最大 1048576。返回本块 data、size、下一 offset、mtime 与块 sha256，适合下载任意二进制。",
     {
       ...file,
       offset: z.number().int().nonnegative(),
@@ -547,7 +719,8 @@ function register(server?: McpServer, actor = "") {
   );
   tool(
     "upload_chunk",
-    "base64 新建，续传带 id、offset，末块 finish",
+    "分块上传",
+    "分块新建文件：首块不传 id 且 offset=0，后续传 id 与当前 offset；每块 data 为 base64。末块 finish=true 时校验整文件 sha256 后落盘，目标已存在则拒绝。cancel=true 取消并删除临时文件。",
     {
       ...file,
       id: version.optional(),
@@ -561,7 +734,8 @@ function register(server?: McpServer, actor = "") {
   );
   tool(
     "transfer_file",
-    "流式复制到新文件",
+    "跨设备复制文件",
+    "把源设备文件流式复制到目标设备路径（toHost + to）；目标已存在时拒绝，不覆盖。",
     { ...file, toHost: name, to: path },
     false,
     (a, p, s) =>
@@ -591,18 +765,21 @@ export function invoke(key: string, p: unknown, signal?: AbortSignal) {
 }
 export function mcp(actor: string, origin: string) {
   return createMcpHandler(() => {
-    const server = new McpServer({
-      name: "momo-ssh",
-      title: "MoMo SSH",
-      version: "1.0.0",
-      icons: [
-        {
-          src: origin + "/icon-192.png",
-          mimeType: "image/png",
-          sizes: ["192x192"],
-        },
-      ],
-    });
+    const server = new McpServer(
+      {
+        name: "momo-ssh",
+        title: "MoMo SSH",
+        version: "1.0.0",
+        icons: [
+          {
+            src: origin + "/icon-192.png",
+            mimeType: "image/png",
+            sizes: ["192x192"],
+          },
+        ],
+      },
+      { instructions: MCP_INSTRUCTIONS },
+    );
     register(server, actor);
     return server;
   });
