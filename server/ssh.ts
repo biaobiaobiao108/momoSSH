@@ -428,60 +428,12 @@ function bufIncludesFrom(
   return typeof match === "string" ? tail.includes(match) : match.test(tail);
 }
 const opening = new Map<string, number>();
-// Windows 设备的 OpenSSH 默认 Shell 常是 cmd，且控制台代码页为 936（GBK），
-// 中文输出会乱码。系统标记为 Windows/PowerShell 的设备先探测 pwsh(7)，不可用回退
-// powershell(5.1)，两者都不可用则按原命令走默认 Shell。探测结果按连接缓存 5 分钟。
-const winShellCache = new WeakMap<
-  Client,
-  { at: number; os: string; shell?: string }
->();
-export const WIN_SHELL_TTL_MS = 300000;
+// Windows 设备要求系统版 pwsh（7）已安装并设为 SSH 默认 Shell
+// （HKLM\SOFTWARE\OpenSSH\DefaultShell），见 README。不再探测、不用
+// powershell(5.1) 回退，也不再经 cmd + chcp 65001 启动交互 Shell：
+// 默认 Shell 即 pwsh，中文与代码页问题由其 UTF-8 输出自然避免。
 export function isWindowsOs(os: string) {
   return /windows|powershell/i.test(os);
-}
-async function execOk(c: Client, command: string) {
-  return new Promise<boolean>((resolve) => {
-    c.exec(command, (e, stream) => {
-      if (e || !stream) return resolve(false);
-      let code: number | null = null;
-      const timer = setTimeout(() => {
-        stream.destroy();
-        resolve(false);
-      }, 5000);
-      const finish = (ok: boolean) => {
-        clearTimeout(timer);
-        resolve(ok);
-      };
-      stream.on("exit", (v: number | null) => {
-        code = v;
-      });
-      stream.once("error", () => finish(false));
-      stream.once("close", () => finish(code === 0));
-      // 无 data 监听时流处于暂停态，close 不触发；resume 丢弃探测输出
-      stream.resume();
-    });
-  });
-}
-export async function winShell(
-  c: Client,
-  os: string,
-): Promise<string | undefined> {
-  if (!isWindowsOs(os)) return undefined;
-  const hit = winShellCache.get(c);
-  if (hit && hit.os === os && Date.now() - hit.at < WIN_SHELL_TTL_MS)
-    return hit.shell;
-  let shell: string | undefined;
-  for (const [probe, exe] of [
-    ["pwsh -NoLogo -Command exit", "pwsh"],
-    ["powershell -NoLogo -Command exit", "powershell"],
-  ] as const) {
-    if (await execOk(c, probe).catch(() => false)) {
-      shell = exe;
-      break;
-    }
-  }
-  winShellCache.set(c, { at: Date.now(), os, shell });
-  return shell;
 }
 // 非交互 Windows 命令经父子两层执行。父层只跑命令转发：经 stdin 收用户命令落临时文件，
 // 用 Start-Process 拉起同名 Shell 子进程并重定向双流，结果读出后写回真实流、透传子进程
@@ -526,7 +478,13 @@ export function wrapWindowsCommand(shell: string, command: string) {
     "Remove-Item $a,$b,$c,$d,$f -Force -ErrorAction SilentlyContinue\n" +
     "if($o){[Console]::Out.Write($o)}if($e){[Console]::Error.Write($e)}exit ([int]$p.ExitCode)";
   return {
-    command: shell + " -NoLogo -NonInteractive -EncodedCommand " + enc(outer),
+    // 末尾 exit $LASTEXITCODE：sshd 以默认 Shell 的 -Command 执行本行，嵌套 pwsh
+    // 非零退出只会让父 Shell 以 1 结束，不透传退出码；显式转发 $LASTEXITCODE 恢复原码。
+    command:
+      shell +
+      " -NoLogo -NonInteractive -EncodedCommand " +
+      enc(outer) +
+      ";exit $LASTEXITCODE",
     stdin: command,
   };
 }
@@ -563,19 +521,14 @@ export async function start(
     }
     let stdin: string | undefined;
     if (kind !== "session" && isWindowsOs(device.os)) {
-      const shell = await winShell(c, device.os).catch(() => undefined);
-      if (shell) {
-        const wrapped = wrapWindowsCommand(shell, command);
-        command = wrapped.command;
-        stdin = wrapped.stdin;
-      }
+      const wrapped = wrapWindowsCommand("pwsh", command);
+      command = wrapped.command;
+      stdin = wrapped.stdin;
     }
     target(host);
     signal?.throwIfAborted();
     ch = await channel<ClientChannel>(c, (done) =>
-      kind === "session"
-        ? openShell(c, device.os, done)
-        : c.exec(command, done),
+      kind === "session" ? openShell(c, done) : c.exec(command, done),
     );
     if (stdin !== undefined) ch.stdin.end(Buffer.from(stdin, "utf8"));
   } finally {
@@ -690,25 +643,13 @@ export async function start(
   }
   return view(s);
 }
-// 交互会话经默认 Shell 先设 UTF8 再进选定 Shell：cmd 控制台代码页为 936 时
-// pwsh 输出的中文仍会经 OEM 码页转码。探测与正式命令一致回退到默认 Shell。
+// 交互会话直接使用服务端默认 Shell。Windows 设备该默认 Shell 已按要求
+// 配为系统 pwsh，不再经 cmd/chcp 中转。
 export function openShell(
   c: Client,
-  os: string,
   done: (e: Error | null | undefined, v: ClientChannel) => void,
 ) {
-  const opts = { term: "xterm-256color", cols: 100, rows: 30 };
-  if (!isWindowsOs(os)) return void c.shell(opts, done);
-  void (async () => {
-    const shell = await winShell(c, os).catch(() => undefined);
-    if (shell)
-      return void c.exec(
-        "chcp 65001 >nul && " + shell + " -NoLogo",
-        { pty: opts },
-        done,
-      );
-    c.shell(opts, done);
-  })();
+  c.shell({ term: "xterm-256color", cols: 100, rows: 30 }, done);
 }
 db.run(
   "create table if not exists jobs(id text primary key,actor text,t integer,v text)",

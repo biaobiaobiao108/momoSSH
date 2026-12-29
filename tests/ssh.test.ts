@@ -21,7 +21,6 @@ const ptyExecs: string[] = [];
 const decodedCommands: string[] = [];
 const stdinCommands: string[] = [];
 const rawWrappedCommands: string[] = [];
-let pwshAvailable = true;
 const ssh = new Server(
   { hostKeys: [utils.generateKeyPairSync("rsa", { bits: 2048 }).private] },
   (c) => {
@@ -44,10 +43,7 @@ const ssh = new Server(
               ch.once("close", () => child.kill());
             })
             .on("exec", (accept, _reject, info) => {
-              if (
-                info.command.startsWith("pwsh ") ||
-                info.command.startsWith("powershell ")
-              ) {
+              if (info.command.startsWith("pwsh ")) {
                 const stream = accept();
                 if (chPty) ptyExecs.push(info.command);
                 const encoded = /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(
@@ -76,20 +72,6 @@ const ssh = new Server(
                     stream.exit(0);
                     stream.end();
                   });
-                  return;
-                }
-                if (info.command.includes("-Command exit")) {
-                  const missingPwsh =
-                    !pwshAvailable && info.command.startsWith("pwsh ");
-                  setTimeout(() => {
-                    stream.exit(missingPwsh ? 1 : 0);
-                    stream.end();
-                  }, 10);
-                  return;
-                }
-                if (!pwshAvailable && info.command.startsWith("pwsh ")) {
-                  stream.exit(1);
-                  stream.end();
                   return;
                 }
                 stream.write("PS>\r\n");
@@ -209,22 +191,16 @@ test("pinned SSH exec and terminal", async () => {
   expect((await (await import("../server/ssh")).snapshot(s)).screen).toContain(
     "echo",
   );
-  // Windows 设备交互会话优先 pwsh：探测通过后以 PTY exec 开 pwsh -NoLogo
+  // Windows 设备交互会话直接开默认 Shell（已配为系统 pwsh），不再探测或经 PTY exec 中转
   ptyExecs.length = 0;
-  pwshAvailable = true;
   store.put("host", { ...h, id: "winpc", os: "Windows" });
   const winId = (await start("", "winpc", "session", "", 0)).id;
-  expect(ptyExecs).toEqual(["chcp 65001 >nul && pwsh -NoLogo"]);
+  expect(ptyExecs).toEqual([]);
+  sessions.get(winId)!.ch.write("hello-win-session");
+  await Bun.sleep(150);
+  expect(read(sessions.get(winId)!).stdout).toContain("hello-win-session");
   sessions.get(winId)!.ch.destroy();
-  // pwsh 不可用时回退 powershell
-  ptyExecs.length = 0;
-  pwshAvailable = false;
-  reset(new Set(["winpc"]));
-  const winId2 = (await start("", "winpc", "session", "", 0)).id;
-  expect(ptyExecs).toEqual(["chcp 65001 >nul && powershell -NoLogo"]);
-  sessions.get(winId2)!.ch.destroy();
   store.remove("host", "winpc");
-  pwshAvailable = true;
   // exec 路径同样走 pwsh 并以 EncodedCommand 包装，解码后与原命令一致
   store.put("host", { ...h, id: "winpc", os: "Windows 11 & WSL" });
   decodedCommands.length = 0;
@@ -241,6 +217,8 @@ test("pinned SSH exec and terminal", async () => {
     "pwsh -NoLogo -NonInteractive -EncodedCommand ",
   );
   expect(rawWrappedCommands[0]).not.toContain("-OutputEncoding UTF8");
+  // sshd 经默认 Shell -Command 执行时不透传嵌套 pwsh 退出码，后缀显式转发
+  expect(rawWrappedCommands[0]).toEndWith(";exit $LASTEXITCODE");
   const inner = decodedCommands[0]!;
   expect(inner).toContain("[scriptblock]::Create");
   expect(inner).toContain("ConciseView");
@@ -272,16 +250,6 @@ test("pinned SSH exec and terminal", async () => {
   expect(outer.indexOf("Start-Process")).toBeLessThan(
     outer.indexOf("exit ([int]$p.ExitCode)"),
   );
-  // pwsh 不可用时 exec 回退 powershell 同样包装
-  pwshAvailable = false;
-  decodedCommands.length = 0;
-  // 缓存按连接 5 分钟：换新连接以绕过缓存（reset 后重新连接才会重新探测）
-  reset(new Set(["winpc"]));
-  const winExec2 = await start("", "winpc", "exec", "Get-Date", 5000);
-  expect(winExec2).toMatchObject({ stdout: "PSOUT" });
-  expect(decodedCommands).toHaveLength(1);
-  expect(stdinCommands).toContain("Get-Date");
-  pwshAvailable = true;
   store.remove("host", "winpc");
   const { invoke, mcp } = await import("../server/tools");
   const actor = "mcp";
