@@ -162,16 +162,7 @@ export function audit(
     throw Error("审计写入失败，操作结果可能未知，请先核实");
   }
 }
-export const clients = new Map<
-  string,
-  { hosts: string[]; readOnly: boolean }
->();
 export const hosts = () => list("host", host);
-export function allowed(actor = "") {
-  const scope = clients.get(actor);
-  return hosts().filter(
-    (h) =>
-      h.enabled &&
-      (scope ? scope.hosts.includes(h.id) : actor === "" || actor === "mcp"),
-  );
+export function allowed() {
+  return hosts().filter((h) => h.enabled);
 }

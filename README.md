@@ -2,7 +2,7 @@
 
 # MoMo SSH
 
-单管理员 SSH 工作台与 Streamable HTTP MCP 服务。可按 MCP 身份限制设备和操作。全局令牌 MCP_TOKEN 仍能访问全部启用设备，完整运维身份继承 SSH 登录账户的 root 或免密 sudo 权限。持有部署机 root 权限的人可以读取主密钥、修改数据库和审计记录。
+单管理员 SSH 工作台与 Streamable HTTP MCP 服务。MCP 只使用 URL 中的 MCP_TOKEN（至少 32 个字符）认证。持有链接即可访问全部启用设备，继承 SSH 登录账户的 root 或免密 sudo 权限。持有部署机 root 权限的人可以读取主密钥、修改数据库和审计记录。
 
 ## 发布镜像
 
@@ -25,7 +25,7 @@ chmod 444 .vault/secret.key
 test -e .env || (umask 077; printf 'PUBLIC_URL=https://ssh.example.com\nADMIN_PASSWORD=%s\nMCP_TOKEN=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env)
 ```
 
-将 .env 内 PUBLIC_URL 改为实际 HTTPS 源地址，保存 ADMIN_PASSWORD 与 MCP_TOKEN。兼容旧客户端的地址为 `PUBLIC_URL/mcp/<MCP_TOKEN>`，不附加 Authorization 头。密钥目录限制为部署用户访问，挂载的文件需允许容器内 bun 用户读取。
+将 .env 内 PUBLIC_URL 改为实际 HTTPS 源地址，保存 ADMIN_PASSWORD 与 MCP_TOKEN。MCP 客户端地址为 `PUBLIC_URL/mcp/<MCP_TOKEN>`，不附加 Authorization 头。密钥目录限制为部署用户访问，挂载的文件需允许容器内 bun 用户读取。
 
 ```sh
 docker compose up -d --build
@@ -34,26 +34,14 @@ docker compose logs --tail=30 momo
 
 容器使用宿主机回环端口 3030。确保容器网络能访问目标地址和 SSH 端口。使用 Tailscale 时可直接填写目标的 Tailnet IP。
 
-## MCP 身份
-
-建议使用独立身份。在 .env 设置 MCP_CLIENTS，下面的示例使用占位符，每个令牌分别用 `openssl rand -hex 32` 生成，替换后再启动。
-
-```dotenv
-MCP_CLIENTS='[{"id":"watch","token":"<监控令牌>","hosts":["nas"]},{"id":"ops","token":"<运维令牌>","hosts":["nas","router"],"readOnly":false}]'
-```
-
-- 推荐客户端连接 `PUBLIC_URL/mcp`，发送 `Authorization: Bearer <令牌>`。不支持请求头时可用 `/mcp/<令牌>`。代理、CDN、监控和报错采集都需排除完整路径及认证头。
-- 支持最多 64 个身份，令牌为 32 至 256 个 URL 安全字符，身份名和令牌各自唯一。hosts 按设备别名授权，每次调用复查启用状态。不要复用旧身份名或设备别名，以免继承历史任务或授权。新设备仅对明确列出该别名的身份和全局令牌可见。
-- 默认只读身份只能列设备、取得连接、查询目录与属性、读取及搜索文件。它能读取目标 SSH 账户可读的文件，包括敏感文件。为监控单独登记受限系统账户，按需限制 SFTP 根目录。完整运维需要显式设置 `readOnly:false`。
-- MCP_TOKEN 至少 32 个字符，保留它就保留全局权限。仅使用独立身份时删除该变量。至少配置一种认证方式。修改或删除身份后执行 `docker compose up -d --force-recreate`。旧进程退出后旧令牌失效，所有身份的连接和终端断开。已发布的文件、已发出的命令及脱离会话的进程无法撤回。服务收到 SIGTERM 时尝试清理空闲上传，断网、强制退出或正在写入时可能残留临时文件。
-- 每个已认证身份每分钟 600 次请求。未通过认证的请求独立计数，超过每分钟 120 次返回 429。
+MCP 每分钟允许 600 次已认证请求。未通过认证的请求独立计数，每分钟超过 120 次返回 429。
 
 ## 1Panel / OpenResty
 
 在 HTTPS 站点内配置以下 location。确认上游 CDN、WAF、访问日志、错误跟踪及监控均不保存 MCP 请求路径，禁止将完整 MCP 链接发到聊天或工单。
 
 ```nginx
-location ^~ /mcp {
+location ^~ /mcp/ {
     access_log off;
     error_log /dev/null crit;
     proxy_pass http://127.0.0.1:3030;
@@ -103,11 +91,11 @@ url = "https://ssh.example.com/mcp/<TOKEN>"
 
 ## 数据和限制
 
-- 停止容器后备份 data 卷内整个目录，另行保管 .vault/secret.key 和 .env。恢复时停机还原同一组文件，并在隔离网络轮换所有令牌。
+- 停止容器后备份 data 卷内整个目录，另行保管 .vault/secret.key 和 .env。恢复时停机还原同一组文件，并在隔离网络更换 MCP_TOKEN。
 - 管理员在审计记录页可查看最近 200 条摘要，点击请求 ID 或输入完整 ID 查询保留期内的详情。工具调用按 requestId 关联开始和结果，SQLite WAL 使用 FULL 同步提交。命令与路径用 JSON 序列化后的 SHA-256 标识，记录版本、备份标识及可用退出码，不记录环境变量值或输出正文。起始审计失败会拒绝操作，结束审计失败时先核实远端结果。审计保留 90 天，任务记录保留 30 天。任务输出可能含敏感内容，需保护数据卷。POSIX 作业使用 sh 并将退出码写入远端 ~/.momo-ssh/jobs 下的独立目录，远端状态和文件备份由用户管理。
-- 编辑上限 8 MiB。浏览器按 1 MiB 分块上传下载，每个文件最多并发下载 6 块，浏览器仍需组装完整文件。上传空闲 15 分钟后尝试清理，中断上传可能遗留 .momo- 临时文件。跨设备复制先写入目标目录的临时文件，传输完成后再发布到目标路径。同一进程内 Web 与 MCP 按目标设备串行执行文件写操作。其他实例、外部编辑器、Shell 和同机不同设备别名仍可并发修改，末次版本校验与发布之间存在窗口。覆盖需要 OpenSSH 原子重命名扩展，新建优先使用硬链接，回退行为取决于 SFTP 服务端。文件备份位于原目录，无法保证扩展属性及 ACL 保留。无 SFTP 时使用 Shell。
+- 编辑上限 8 MiB。浏览器按 1 MiB 分块上传下载，每个文件最多并发下载 6 块，浏览器仍需组装完整文件。上传空闲 15 分钟或收到 SIGTERM 时尝试清理空闲上传，中断上传可能遗留 .momo- 临时文件。跨设备复制先写入目标目录的临时文件，传输完成后再发布到目标路径。同一进程内 Web 与 MCP 按目标设备串行执行文件写操作。其他实例、外部编辑器、Shell 和同机不同设备别名仍可并发修改，末次版本校验与发布之间存在窗口。覆盖需要 OpenSSH 原子重命名扩展，新建优先使用硬链接，回退行为取决于 SFTP 服务端。文件备份位于原目录，无法保证扩展属性及 ACL 保留。无 SFTP 时使用 Shell。
 - PTY 空闲一小时后回收。输出只保留最近 524288 个 stdout 字符及 65536 个 stderr 字符。需要更完整的日志时在目标设备重定向到文件。
 
 ## 开发
 
-Bun 1.5.0。设置 ADMIN_PASSWORD、KEY_FILE、PUBLIC_URL 和 MCP_TOKEN 或 MCP_CLIENTS 后运行 bun install --frozen-lockfile 与 bun run dev。开发默认地址 http://localhost:3000 。前端改动后运行 bun run build。质量门禁为 Bun 原生能力：`bun run typecheck`（类型检查）、`bun run lint`（含类型感知规则）、`bun run fmt`（格式化）与 `bun run check`（三项全跑，含格式检查）。配置见 `bunfig.toml` 与 `tsconfig.json`。运行 bun test，设置 SFTP_SERVER 为本机 OpenSSH sftp-server 的绝对路径可启用 SFTP 集成用例。Base64 与分组已用手写实现，不依赖 `Uint8Array.toBase64/fromBase64` 与 `Object.groupBy` 新 API。
+Bun 1.5.0。设置 ADMIN_PASSWORD、KEY_FILE、PUBLIC_URL 和 MCP_TOKEN 后运行 bun install --frozen-lockfile 与 bun run dev。开发默认地址 http://localhost:3000 。前端改动后运行 bun run build。质量门禁为 Bun 原生能力：`bun run typecheck`（类型检查）、`bun run lint`（含类型感知规则）、`bun run fmt`（格式化）与 `bun run check`（三项全跑，含格式检查）。配置见 `bunfig.toml` 与 `tsconfig.json`。运行 bun test，设置 SFTP_SERVER 为本机 OpenSSH sftp-server 的绝对路径可启用 SFTP 集成用例。Base64 与分组已用手写实现，不依赖 `Uint8Array.toBase64/fromBase64` 与 `Object.groupBy` 新 API。

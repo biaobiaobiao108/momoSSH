@@ -106,7 +106,6 @@ test("pinned SSH exec and terminal", async () => {
   ]);
   store.remove("host", "a");
   store.remove("host", "b");
-  store.clients.set("concurrent", { hosts: ["local"], readOnly: false });
   const concurrent = await Promise.allSettled(
     Array.from({ length: 33 }, () =>
       start("concurrent", "local", "exec", "demo", 3000),
@@ -145,7 +144,7 @@ test("pinned SSH exec and terminal", async () => {
   );
   const { invoke, mcp } = await import("../server/tools");
   const actor = "mcp";
-  const handler = mcp(actor);
+  const handler = mcp();
   async function call(name: string, args: unknown) {
     const response = await handler.fetch(
       new Request("http://localhost/mcp/test", {

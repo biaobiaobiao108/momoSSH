@@ -177,8 +177,8 @@ export async function connect(
   }
   return p;
 }
-export function target(actor: string, id: string) {
-  const h = allowed(actor).find((x) => x.id === id);
+export function target(id: string) {
+  const h = allowed().find((x) => x.id === id);
   if (!h) throw Error("设备未授权或已停用");
   return h;
 }
@@ -418,7 +418,7 @@ export async function start(
   limit = defaultLimit,
   mode?: OutputMode,
 ) {
-  const device = target(actor, host);
+  const device = target(host);
   const count = opening.get(actor) ?? 0;
   if (
     count +
@@ -439,7 +439,7 @@ export async function start(
       const script = command.replaceAll("'", "'\\''");
       command = `umask 077; d="$HOME/.momo-ssh/jobs/${id}"; mkdir -p "$d" || exit 125; (sh -c '${script}'); rc=$?; printf '%s' "$rc" > "$d/status"; exit "$rc"`;
     }
-    target(actor, host);
+    target(host);
     signal?.throwIfAborted();
     ch = await channel<ClientChannel>(c, (done) =>
       kind === "session"
@@ -572,7 +572,7 @@ export async function recover(actor: string, id: string) {
   const job = JSON.parse(row.v) as ReturnType<typeof read> & {
     tracked: boolean;
   };
-  target(actor, job.host);
+  target(job.host);
   if (job.tracked && job.state === "unknown" && /^[a-f0-9]{64}$/.test(id)) {
     const result = await start(
       actor,
@@ -620,7 +620,7 @@ setInterval(() => {
   auditPrune.run(Date.now() - 90 * 86400000);
 }, 60000).unref();
 export async function files(actor: string, id: string) {
-  const host = target(actor, id);
+  const host = target(id);
   const key = actor + ":" + id;
   const pooled = sftpPool.get(key);
   if (pooled && !pooled.closed) {
@@ -644,7 +644,7 @@ export async function files(actor: string, id: string) {
   };
   const promise = (async () => {
     const c = await connect(actor, host);
-    target(actor, id);
+    target(id);
     const wrapper = await channel<SFTPWrapper>(c, (done) => c.sftp(done));
     if (entry.closed) {
       wrapper.end();

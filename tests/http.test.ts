@@ -8,9 +8,7 @@ test("admin and MCP lifecycle", async () => {
     password = randomBytes(16).toString("hex"),
     mcpToken = randomBytes(32).toString("hex");
   mkdirSync(dir + "/dist");
-  const monitor = randomBytes(32).toString("hex"),
-    operator = randomBytes(32).toString("hex");
-  const launch = (legacy: string, readToken: string) =>
+  const launch = (token: string) =>
     Bun.spawn(["bun", import.meta.dir + "/../server/index.ts"], {
       cwd: dir,
       env: {
@@ -20,15 +18,11 @@ test("admin and MCP lifecycle", async () => {
         DATA_DIR: dir,
         KEY_FILE: dir + "/key",
         ADMIN_PASSWORD: password,
-        MCP_TOKEN: legacy,
-        MCP_CLIENTS: JSON.stringify([
-          { id: "monitor", token: readToken, hosts: ["test"] },
-          { id: "ops", token: operator, hosts: ["test"], readOnly: false },
-        ]),
+        MCP_TOKEN: token,
       },
       stdout: "pipe",
     });
-  let child = launch(mcpToken, monitor);
+  let child = launch(mcpToken);
   try {
     await child.stdout.getReader().read();
     const asset = origin + "/later.js";
@@ -41,7 +35,7 @@ test("admin and MCP lifecycle", async () => {
         method: "POST",
         headers: {
           origin,
-          authorization: "Bearer " + bearer,
+          ...(bearer ? { authorization: "Bearer " + bearer } : {}),
           cookie,
           accept: "application/json, text/event-stream",
           "content-type": "application/json",
@@ -120,41 +114,22 @@ test("admin and MCP lifecycle", async () => {
     expect((await post("host", { ...host, id: "other" })).status).toBe(200);
     cookie = "";
     expect(await call("list_hosts", {})).toContain("other");
-    const scoped = async (token: string, name: string, args: unknown = {}) =>
-      (
-        await post(
-          "mcp",
-          {
-            jsonrpc: "2.0",
-            id: 1,
-            method: "tools/call",
-            params: { name, arguments: args },
-          },
-          token,
-        )
-      ).text();
-    expect(await scoped(monitor, "list_hosts")).toContain("test");
-    expect(await scoped(monitor, "list_hosts")).not.toContain("other");
+    expect((await post("mcp/", {}, mcpToken)).status).toBe(401);
+    expect((await post("mcp", {}, mcpToken)).status).toBe(401);
     expect(
-      await scoped(monitor, "exec_command", { host: "test", command: "demo" }),
-    ).not.toContain("structuredContent");
-    expect(
-      await scoped(operator, "exec_batch", {
-        hosts: ["test", "other"],
-        command: secret,
-      }),
+      await call("exec_batch", { hosts: ["test", "missing"], command: secret }),
     ).toContain("HOST_NOT_AUTHORIZED");
     expect(
-      await scoped(operator, "transfer_file", {
+      await call("transfer_file", {
         host: "test",
-        toHost: "other",
+        toHost: "missing",
         path: "x",
         to: "y",
       }),
     ).toContain("HOST_NOT_AUTHORIZED");
     for (let i = 0; i < 605; i++) await (await post("mcp/bad", {})).text();
     expect((await post("mcp/bad", {})).status).toBe(429);
-    expect(await scoped(monitor, "list_hosts")).toContain("test");
+    expect(await call("list_hosts", {})).toContain("test");
     const info = await call("get_host", { host: "test" });
     expect(info.split("127.0.0.1")).toHaveLength(2);
     expect(list).toContain("read_output");
@@ -187,16 +162,23 @@ test("admin and MCP lifecycle", async () => {
       401,
     );
     expect(audit).not.toContain(secret);
-    expect(audit).not.toContain(operator);
+    expect(audit).not.toContain(mcpToken);
     child.kill();
     await child.exited;
     const rotated = randomBytes(32).toString("hex");
-    child = launch("", rotated);
+    child = launch(rotated);
     await child.stdout.getReader().read();
-    expect((await post("mcp", {}, monitor)).status).toBe(401);
     expect((await post("mcp/" + mcpToken, {})).status).toBe(401);
-    expect(await scoped(rotated, "list_hosts")).toContain("test");
-    expect(await scoped(operator, "list_hosts")).toContain("test");
+    expect(
+      await (
+        await post("mcp/" + rotated, {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "list_hosts", arguments: {} },
+        })
+      ).text(),
+    ).toContain("test");
   } finally {
     child.kill();
     await child.exited;
