@@ -18,6 +18,7 @@ const { connect, start, reset, sessions, read } = await import("../server/ssh");
 let sftpCount = 0;
 const ptyExecs: string[] = [];
 const decodedCommands: string[] = [];
+const rawWrappedCommands: string[] = [];
 let pwshAvailable = true;
 const ssh = new Server(
   { hostKeys: [utils.generateKeyPairSync("rsa", { bits: 2048 }).private] },
@@ -51,6 +52,7 @@ const ssh = new Server(
                   info.command,
                 );
                 if (encoded) {
+                  rawWrappedCommands.push(info.command);
                   decodedCommands.push(
                     Buffer.from(encoded[1]!, "base64").toString("utf16le"),
                   );
@@ -214,6 +216,21 @@ test("pinned SSH exec and terminal", async () => {
   expect(decodedCommands).toHaveLength(1);
   expect(decodedCommands[0]).toContain("Write-Output 你好");
   expect(decodedCommands[0]).toContain("$LASTEXITCODE");
+  expect(rawWrappedCommands).toHaveLength(1);
+  expect(rawWrappedCommands[0]).toStartWith(
+    "pwsh -NoLogo -NonInteractive -EncodedCommand ",
+  );
+  expect(rawWrappedCommands[0]).not.toContain("-OutputEncoding UTF8");
+  const inner = decodedCommands[0]!;
+  expect(inner.indexOf("[Console]::OutputEncoding")).toBeLessThan(
+    inner.indexOf("Write-Output 你好"),
+  );
+  expect(inner.indexOf("$OutputEncoding")).toBeLessThan(
+    inner.indexOf("Write-Output 你好"),
+  );
+  expect(inner.indexOf("$rc = $LASTEXITCODE")).toBeLessThan(
+    inner.indexOf("-not $?"),
+  );
   // pwsh 不可用时 exec 回退 powershell 同样包装
   pwshAvailable = false;
   decodedCommands.length = 0;

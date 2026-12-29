@@ -463,18 +463,19 @@ export async function winShell(
   winShellCache.set(c, { at: Date.now(), os, shell });
   return shell;
 }
-// 把命令包进选定 Shell：-EncodedCommand（UTF-16LE base64）绕过引号与代码页问题；
-// $LASTEXITCODE 透传原生命令退出码，PowerShell 自身错误（$? 为假）归一为 1。
+// 把命令包进选定 Shell：-EncodedCommand（UTF-16LE base64）绕过引号问题。
+// 输出编码在脚本内部设置（无 -OutputEncoding 启动参数，带上会以 64 退出）。
+// 先保存并清零 $LASTEXITCODE：原生命令失败（如 ipconfig 报错）本身已令 $? 为假，
+// 若先看 $? 会把真实退出码吞成 1；仅当无原生退出码且 $? 为假时归一为 1。
 export function wrapWindowsCommand(shell: string, command: string) {
   const wrapped =
+    "$global:LASTEXITCODE = $null\n" +
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
+    "$OutputEncoding = [Console]::OutputEncoding\n" +
     command +
-    "\nif (-not $?) { exit 1 }\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }";
+    "\n$rc = $LASTEXITCODE\nif ($null -ne $rc) { exit $rc }\nif (-not $?) { exit 1 }";
   const encoded = Buffer.from(wrapped, "utf16le").toString("base64");
-  return (
-    shell +
-    " -NoLogo -NonInteractive -OutputEncoding UTF8 -EncodedCommand " +
-    encoded
-  );
+  return shell + " -NoLogo -NonInteractive -EncodedCommand " + encoded;
 }
 export async function start(
   actor: string,
