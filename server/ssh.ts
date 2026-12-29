@@ -464,16 +464,21 @@ export async function winShell(
   return shell;
 }
 // 把命令包进选定 Shell：-EncodedCommand（UTF-16LE base64）绕过引号问题。
-// 输出编码在脚本内部设置（无 -OutputEncoding 启动参数，带上会以 64 退出）。
-// 先保存并清零 $LASTEXITCODE：原生命令失败（如 ipconfig 报错）本身已令 $? 为假，
-// 若先看 $? 会把真实退出码吞成 1；仅当无原生退出码且 $? 为假时归一为 1。
+// 输出编码在脚本内部设置（无此启动参数，带上会以 64 退出）。
+// 错误流在脚本内捕获后以纯文本写出 stderr：-NonInteractive 下错误以 CLIXML 序列化，
+// 直接透传不可读。捕获后 $? 与 $LASTEXITCODE 需在同一语句组内先行保存，
+// 任一赋值都会刷新 $?。原生命令退出码优先透传，其次 $? 失败归一为 1。
 export function wrapWindowsCommand(shell: string, command: string) {
   const wrapped =
     "$global:LASTEXITCODE = $null\n" +
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
     "$OutputEncoding = [Console]::OutputEncoding\n" +
+    "$errs = & { " +
     command +
-    "\n$rc = $LASTEXITCODE\nif ($null -ne $rc) { exit $rc }\nif (-not $?) { exit 1 }";
+    " } 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { $_ } }\n" +
+    "$ok = $?; $rc = $LASTEXITCODE\n" +
+    "foreach ($e in $errs) { [Console]::Error.WriteLine($e) }\n" +
+    "if ($null -ne $rc) { exit $rc }\nif (-not $ok) { exit 1 }";
   const encoded = Buffer.from(wrapped, "utf16le").toString("base64");
   return shell + " -NoLogo -NonInteractive -EncodedCommand " + encoded;
 }
@@ -628,7 +633,8 @@ export async function start(
   }
   return view(s);
 }
-// 交互会话用 winShell() 的结果开对应 Shell；探测失败则回退服务端默认 Shell。
+// 交互会话经默认 Shell 先设 UTF8 再进选定 Shell：cmd 控制台代码页为 936 时
+// pwsh 输出的中文仍会经 OEM 码页转码。探测与正式命令一致回退到默认 Shell。
 export function openShell(
   c: Client,
   os: string,
@@ -638,7 +644,12 @@ export function openShell(
   if (!isWindowsOs(os)) return void c.shell(opts, done);
   void (async () => {
     const shell = await winShell(c, os).catch(() => undefined);
-    if (shell) return void c.exec(shell + " -NoLogo", { pty: opts }, done);
+    if (shell)
+      return void c.exec(
+        "chcp 65001 >nul && " + shell + " -NoLogo",
+        { pty: opts },
+        done,
+      );
     c.shell(opts, done);
   })();
 }

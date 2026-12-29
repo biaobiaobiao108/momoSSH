@@ -197,14 +197,14 @@ test("pinned SSH exec and terminal", async () => {
   pwshAvailable = true;
   store.put("host", { ...h, id: "winpc", os: "Windows" });
   const winId = (await start("", "winpc", "session", "", 0)).id;
-  expect(ptyExecs).toEqual(["pwsh -NoLogo"]);
+  expect(ptyExecs).toEqual(["chcp 65001 >nul && pwsh -NoLogo"]);
   sessions.get(winId)!.ch.destroy();
   // pwsh 不可用时回退 powershell
   ptyExecs.length = 0;
   pwshAvailable = false;
   reset(new Set(["winpc"]));
   const winId2 = (await start("", "winpc", "session", "", 0)).id;
-  expect(ptyExecs).toEqual(["powershell -NoLogo"]);
+  expect(ptyExecs).toEqual(["chcp 65001 >nul && powershell -NoLogo"]);
   sessions.get(winId2)!.ch.destroy();
   store.remove("host", "winpc");
   pwshAvailable = true;
@@ -228,8 +228,14 @@ test("pinned SSH exec and terminal", async () => {
   expect(inner.indexOf("$OutputEncoding")).toBeLessThan(
     inner.indexOf("Write-Output 你好"),
   );
+  // 错误流捕获解码为纯文本，$? 先于 $LASTEXITCODE 保存（任一赋值刷新 $?）
+  expect(inner).toContain("2>&1");
+  expect(inner).toContain("[Console]::Error.WriteLine");
+  expect(inner.indexOf("$ok = $?")).toBeLessThan(
+    inner.indexOf("$rc = $LASTEXITCODE"),
+  );
   expect(inner.indexOf("$rc = $LASTEXITCODE")).toBeLessThan(
-    inner.indexOf("-not $?"),
+    inner.indexOf("-not $ok"),
   );
   // pwsh 不可用时 exec 回退 powershell 同样包装
   pwshAvailable = false;
