@@ -463,29 +463,52 @@ export async function winShell(
   winShellCache.set(c, { at: Date.now(), os, shell });
   return shell;
 }
-// 把命令包进选定 Shell：-EncodedCommand（UTF-16LE base64）绕过引号问题。
-// 输出编码在脚本内部设置（无此启动参数，带上会以 64 退出）。
-// 错误流经临时文件单独捕获：stdout 直接透传不进管道（进管道会把普通输出当错误并
-// 掩盖原命令失败状态）；错误在 try/catch 内转纯文本，捕获后写回 stderr，
-// 绕过 -NonInteractive 下的 CLIXML 序列化。
-// 退出码在捕获 $? 的同一语句组内与 $LASTEXITCODE 一并保存（任一赋值刷新 $?），
-// 原生命令退出码优先透传，其次命令失败归一为 1。
+// 非交互 Windows 命令经父子两层执行。父层只跑命令转发：经 stdin 收用户命令落临时文件，
+// 用 Start-Process 拉起同名 Shell 子进程并重定向双流，结果读出后写回真实流、透传子进程
+// 退出码。用户命令走 stdin 不进命令行，EncodedCommand 内容不随命令增长，避开 cmd.exe
+// 8191 字符上限（双层全嵌套 EncodedCommand 实测 9528 必超限）。
+// 子层以 [scriptblock]::Create(stdin) 执行：错误重定向父层给定的临时文件（exit 后内容仍在，
+// 父层补回 stderr），Write-Host(6>) 同理收为主层 stdout 尾部。$? 与 $LASTEXITCODE 在
+// 同一 try 内紧跟调用保存；原生命令退出码优先，其次错误非空或 $? 假归一 1。
+// 子进程 stderr 偶发 CLIXML 头尾（PC pwsh 7.7.1 实测），父层先按 "#< CLIXML" 头与
+// 最后一个 "<Objs " 标记剥离再拼接错误文件。父层须设 ProgressPreference 静默：
+// Remove-Item 等的进展记录会被宿主在进程退出时 CLIXML 成帧并吞掉同流先写内容
+// （实测约三至四成概率触发，标记行可证整段被包装），设为 SilentlyContinue 后消除。
+// 两层都不向用户命令注入管道；流内顺序在 exit 路径上变为 stdout 先、回放 stderr 后，
+// 这是双流物理分离的固有限制。-OutputEncoding 不是启动参数，带上会以 64 退出。
+const winChildScript =
+  "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$ErrorView='ConciseView';$ProgressPreference='SilentlyContinue';$global:LASTEXITCODE=$null\n" +
+  "$ef=$env:ME;if(-not $ef){$ef=[IO.Path]::GetTempFileName()}\n" +
+  "$hf=$env:MH;if(-not $hf){$hf=[IO.Path]::GetTempFileName()}\n" +
+  "$m=[IO.MemoryStream]::new();[Console]::OpenStandardInput().CopyTo($m);$t=[Text.Encoding]::UTF8.GetString($m.ToArray())\n" +
+  "$ok=$true;$rc=$null\n" +
+  "try{$s=[scriptblock]::Create($t);& $s 2>$ef 6>$hf;$ok=$?;$rc=$LASTEXITCODE}catch{$ok=$false;$rc=$LASTEXITCODE;$_|Out-String|Add-Content $ef -Encoding utf8}\n" +
+  "if((Get-Item $ef).Length-gt 0){$ok=$false}\n" +
+  "if($null-ne $rc){exit $rc}if(-not $ok){exit 1}";
 export function wrapWindowsCommand(shell: string, command: string) {
-  const wrapped =
-    "$global:LASTEXITCODE = $null\n" +
-    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
-    "$OutputEncoding = [Console]::OutputEncoding\n" +
-    "$ef = [IO.Path]::GetTempFileName()\n" +
-    "$failed = $false\n" +
-    "$ok = $true; $rc = $null\n" +
-    "try { & { " +
-    command +
-    " } 2>$ef; $ok = $?; $rc = $LASTEXITCODE } catch { $failed = $true; $ok = $false; $rc = $LASTEXITCODE; $_ | Out-String | Add-Content -LiteralPath $ef -Encoding utf8 }\n" +
-    "if ($failed) { $ok = $false }\n" +
-    "if (Test-Path -LiteralPath $ef) { Get-Content -LiteralPath $ef -Encoding utf8 | ForEach-Object { [Console]::Error.WriteLine($_) }; Remove-Item -LiteralPath $ef -Force }\n" +
-    "if ($null -ne $rc) { exit $rc }\nif (-not $ok) { exit 1 }";
-  const encoded = Buffer.from(wrapped, "utf16le").toString("base64");
-  return shell + " -NoLogo -NonInteractive -EncodedCommand " + encoded;
+  const childEncoded = Buffer.from(winChildScript, "utf16le").toString(
+    "base64",
+  );
+  const outer =
+    "$ErrorActionPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue'\n" +
+    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n" +
+    "$a=[IO.Path]::GetTempFileName();$b=[IO.Path]::GetTempFileName();$c=[IO.Path]::GetTempFileName();$d=[IO.Path]::GetTempFileName();$f=[IO.Path]::GetTempFileName();$env:ME=$c;$env:MH=$d\n" +
+    "$m=[IO.MemoryStream]::new();[Console]::OpenStandardInput().CopyTo($m);[IO.File]::WriteAllBytes($f,$m.ToArray())\n" +
+    "$p=Start-Process " +
+    shell +
+    " -ArgumentList '-NoLogo','-NonInteractive','-EncodedCommand','" +
+    childEncoded +
+    "' -RedirectStandardInput $f -RedirectStandardOutput $a -RedirectStandardError $b -Wait -PassThru\n" +
+    "$o=[IO.File]::ReadAllText($a,[Text.Encoding]::UTF8);$e=[IO.File]::ReadAllText($b,[Text.Encoding]::UTF8)\n" +
+    "if($e.StartsWith('#< CLIXML')){$e=$e.Substring($e.IndexOf(\"`n\")+1);$i=$e.LastIndexOf('<Objs ');if($i-ge 0){$e=$e.Substring(0,$i)}}\n" +
+    "$e+=[IO.File]::ReadAllText($c,[Text.Encoding]::UTF8);$o+=[IO.File]::ReadAllText($d,[Text.Encoding]::UTF8)\n" +
+    "Remove-Item $a,$b,$c,$d,$f -Force -ErrorAction SilentlyContinue\n" +
+    "if($o){[Console]::Out.Write($o)}if($e){[Console]::Error.Write($e)}exit ([int]$p.ExitCode)";
+  const encoded = Buffer.from(outer, "utf16le").toString("base64");
+  return {
+    command: shell + " -NoLogo -NonInteractive -EncodedCommand " + encoded,
+    stdin: command,
+  };
 }
 export async function start(
   actor: string,
@@ -518,9 +541,14 @@ export async function start(
       const script = command.replaceAll("'", "'\\''");
       command = `umask 077; d="$HOME/.momo-ssh/jobs/${id}"; mkdir -p "$d" || exit 125; (sh -c '${script}'); rc=$?; printf '%s' "$rc" > "$d/status"; exit "$rc"`;
     }
+    let stdin: string | undefined;
     if (kind !== "session" && isWindowsOs(device.os)) {
       const shell = await winShell(c, device.os).catch(() => undefined);
-      if (shell) command = wrapWindowsCommand(shell, command);
+      if (shell) {
+        const wrapped = wrapWindowsCommand(shell, command);
+        command = wrapped.command;
+        stdin = wrapped.stdin;
+      }
     }
     target(host);
     signal?.throwIfAborted();
@@ -529,6 +557,7 @@ export async function start(
         ? openShell(c, device.os, done)
         : c.exec(command, done),
     );
+    if (stdin !== undefined) ch.stdin.end(Buffer.from(stdin, "utf8"));
   } finally {
     const remaining = opening.get(actor)! - 1;
     if (remaining) opening.set(actor, remaining);

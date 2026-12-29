@@ -18,6 +18,7 @@ const { connect, start, reset, sessions, read } = await import("../server/ssh");
 let sftpCount = 0;
 const ptyExecs: string[] = [];
 const decodedCommands: string[] = [];
+const stdinCommands: string[] = [];
 const rawWrappedCommands: string[] = [];
 let pwshAvailable = true;
 const ssh = new Server(
@@ -53,12 +54,27 @@ const ssh = new Server(
                 );
                 if (encoded) {
                   rawWrappedCommands.push(info.command);
+                  const outerScript = Buffer.from(
+                    encoded[1]!,
+                    "base64",
+                  ).toString("utf16le");
+                  const innerEncoded =
+                    /-EncodedCommand','([A-Za-z0-9+/=]+)'/.exec(outerScript);
                   decodedCommands.push(
-                    Buffer.from(encoded[1]!, "base64").toString("utf16le"),
+                    innerEncoded
+                      ? Buffer.from(innerEncoded[1]!, "base64").toString(
+                          "utf16le",
+                        )
+                      : outerScript,
                   );
-                  stream.write("PSOUT");
-                  stream.exit(0);
-                  stream.end();
+                  const chunks: Buffer[] = [];
+                  stream.on("data", (b: Buffer) => chunks.push(b));
+                  stream.on("end", () => {
+                    stdinCommands.push(Buffer.concat(chunks).toString("utf8"));
+                    stream.write("PSOUT");
+                    stream.exit(0);
+                    stream.end();
+                  });
                   return;
                 }
                 if (info.command.includes("-Command exit")) {
@@ -211,10 +227,13 @@ test("pinned SSH exec and terminal", async () => {
   // exec 路径同样走 pwsh 并以 EncodedCommand 包装，解码后与原命令一致
   store.put("host", { ...h, id: "winpc", os: "Windows 11 & WSL" });
   decodedCommands.length = 0;
+  stdinCommands.length = 0;
   const winExec = await start("", "winpc", "exec", "Write-Output 你好", 5000);
   expect(winExec).toMatchObject({ stdout: "PSOUT", exitCode: 0 });
   expect(decodedCommands).toHaveLength(1);
-  expect(decodedCommands[0]).toContain("Write-Output 你好");
+  expect(stdinCommands).toEqual(["Write-Output 你好"]);
+  expect(rawWrappedCommands[0]!).not.toContain("Write-Output");
+  expect(rawWrappedCommands[0]!.length).toBeLessThan(8192);
   expect(decodedCommands[0]).toContain("$LASTEXITCODE");
   expect(rawWrappedCommands).toHaveLength(1);
   expect(rawWrappedCommands[0]).toStartWith(
@@ -222,22 +241,29 @@ test("pinned SSH exec and terminal", async () => {
   );
   expect(rawWrappedCommands[0]).not.toContain("-OutputEncoding UTF8");
   const inner = decodedCommands[0]!;
-  expect(inner.indexOf("[Console]::OutputEncoding")).toBeLessThan(
-    inner.indexOf("Write-Output 你好"),
-  );
-  expect(inner.indexOf("$OutputEncoding")).toBeLessThan(
-    inner.indexOf("Write-Output 你好"),
-  );
-  // 错误流经临时文件捕获并转纯文本；命令不得进 2>&1 管道（会吞 stdout 并掩盖失败）
+  expect(inner).toContain("[scriptblock]::Create");
+  expect(inner).toContain("ConciseView");
+  // 错误与 Write-Host 经父层临时文件回放；命令不进管道吞 stdout
   expect(inner).not.toContain("2>&1");
   expect(inner).toContain("2>$ef");
-  expect(inner).toContain("catch");
-  expect(inner).toContain("[Console]::Error.WriteLine");
-  expect(inner.indexOf("$ok = $?")).toBeLessThan(
-    inner.indexOf("$rc = $LASTEXITCODE"),
+  expect(inner).toContain("6>$hf");
+  expect(inner).toContain("$env:ME");
+  expect(inner.indexOf("$ok=$?")).toBeLessThan(
+    inner.indexOf("$rc=$LASTEXITCODE"),
   );
-  expect(inner.indexOf("$rc = $LASTEXITCODE")).toBeLessThan(
+  expect(inner.indexOf("$rc=$LASTEXITCODE")).toBeLessThan(
     inner.indexOf("-not $ok"),
+  );
+  const outer = Buffer.from(
+    /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(rawWrappedCommands[0]!)![1]!,
+    "base64",
+  ).toString("utf16le");
+  expect(outer).toContain("Start-Process pwsh");
+  expect(outer).toContain("$env:ME=");
+  expect(outer).toContain("$ProgressPreference='SilentlyContinue'");
+  expect(outer).toContain("#< CLIXML");
+  expect(outer.indexOf("Start-Process")).toBeLessThan(
+    outer.indexOf("exit ([int]$p.ExitCode)"),
   );
   // pwsh 不可用时 exec 回退 powershell 同样包装
   pwshAvailable = false;
@@ -247,7 +273,7 @@ test("pinned SSH exec and terminal", async () => {
   const winExec2 = await start("", "winpc", "exec", "Get-Date", 5000);
   expect(winExec2).toMatchObject({ stdout: "PSOUT" });
   expect(decodedCommands).toHaveLength(1);
-  expect(decodedCommands[0]).toContain("Get-Date");
+  expect(stdinCommands).toContain("Get-Date");
   pwshAvailable = true;
   store.remove("host", "winpc");
   const { invoke, mcp } = await import("../server/tools");

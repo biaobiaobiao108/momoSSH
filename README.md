@@ -96,7 +96,7 @@ url = "https://ssh.example.com/mcp/<TOKEN>"
 - 停止容器后备份 data 卷内整个目录，另行保管 .vault/secret.key 和 .env。恢复时停机还原同一组文件，并在隔离网络更换 MCP_TOKEN。
 - 管理员在审计记录页按 rowid 游标分页查看审计摘要（每页 50 条，加载更多续读，筛选选项由服务端统计返回），点击请求 ID 或输入完整 ID 查询保留期内的详情。工具调用按 requestId 关联开始和结果，SQLite WAL 使用 FULL 同步提交，数据库及 `-wal`/`-shm` 权限收紧为 600、数据目录权限收紧为 700。命令与路径用 JSON 序列化后的 SHA-256 标识，记录版本、备份标识及可用退出码，不记录环境变量值或输出正文。起始审计失败会拒绝操作，结束与错误审计失败时先核实远端结果。审计保留 90 天，任务记录保留 30 天且最多 200 条、总量 64 MiB，超出淘汰最旧的已结束任务。任务输出可能含敏感内容，需保护数据卷。POSIX 作业使用 sh 并将退出码写入远端 ~/.momo-ssh/jobs 下的独立目录，远端状态和文件备份由用户管理。
 - 编辑上限 8 MiB。浏览器按 1 MiB 分块上传下载，每个文件最多并发下载 6 块，浏览器仍需组装完整文件。上传空闲 15 分钟或收到 SIGTERM 时尝试清理空闲上传，中断上传可能遗留 .momo- 临时文件。跨设备复制先写入目标目录的临时文件，流式计算 SHA-256 并回读校验、比对源文件复制前后的大小与修改时间，校验通过后才发布到目标路径，目标已存在时拒绝。同一进程内 Web 与 MCP 按目标设备连接端点（地址:端口:用户名）串行执行文件写操作，同机不同别名共用同一串行键。其他实例、外部编辑器、Shell 仍可并发修改，末次版本校验与发布之间存在窗口。覆盖需要 OpenSSH 原子重命名扩展，新建优先使用硬链接，回退行为取决于 SFTP 服务端。文件备份位于原目录，写入失败时临时文件与备份一并清理，无法保证扩展属性及 ACL 保留。无 SFTP 时使用 Shell。
-- PTY 空闲一小时后回收。输出只保留最近 524288 个 stdout 字符及 65536 个 stderr 字符。需要更完整的日志时在目标设备重定向到文件。设备系统标记为 Windows/PowerShell 时，先探测 `pwsh`（结果按连接缓存 5 分钟）：交互终端开 PowerShell 7（`pwsh -NoLogo`），不可用回退 `powershell`（5.1），再回退服务端默认 Shell；`exec_command`/`start_job`/`exec_batch` 同样选定 Shell 并以 -EncodedCommand（UTF-16LE base64，脚本内首行设置 [Console]::OutputEncoding 与 $OutputEncoding 为 UTF8）包装执行，避免默认 cmd 的 936 代码页乱码，命令仍按 PowerShell 语法书写。
+- PTY 空闲一小时后回收。输出只保留最近 524288 个 stdout 字符及 65536 个 stderr 字符。需要更完整的日志时在目标设备重定向到文件。设备系统标记为 Windows/PowerShell 时，先探测 `pwsh`（结果按连接缓存 5 分钟）：交互终端开 PowerShell 7（`pwsh -NoLogo`），不可用回退 `powershell`（5.1），再回退服务端默认 Shell；`exec_command`/`start_job`/`exec_batch` 同样选定 Shell 非交互执行：命令经 stdin 交子进程以脚本块运行并捕获双流，避免默认 cmd 的 936 代码页乱码，命令仍按 PowerShell 语法书写。
 
 ## 开发
 
