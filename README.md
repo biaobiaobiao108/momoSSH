@@ -4,6 +4,16 @@
 
 单用户 SSH 工作台与 Streamable HTTP MCP 服务。每条授权链接都能在选中设备上执行任意 Shell 命令，继承登录账户的 root 或免密 sudo 权限。持有部署机 root 权限的人可以读取主密钥、修改数据库和审计记录。
 
+## 发布镜像
+
+推送 `v*` 形式的语义化版本 tag（如 `v0.1.0`）触发 `.github/workflows/release.yml`：先跑类型检查、Lint、格式检查与测试（含 SFTP），再在镜像内冒烟（首页、CSP、401、非 root 用户），最后推送多架构镜像（linux/amd64、linux/arm64）到 GHCR。标签规则：完整版本（如 `0.1.0`，tag 的 `v` 前缀去掉）、`MAJOR.MINOR`（如 `0.1`）；`latest` 只跟随正式版本 tag，预发布 tag（如 `v0.2.0-beta.1`）不覆盖它。
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+docker pull ghcr.io/biaobiaobiao108/momo-ssh:0.1.0
+```
+
 ## Docker Compose
 
 在有 Docker Compose 的 VPS 上进入项目目录。首次部署运行以下命令，已有密钥时不要重新生成。
