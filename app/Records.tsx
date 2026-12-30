@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from "react";
+import { useCallback, useEffect, useState, useRef } from "react";
 import { api, type AuditRow, type Job } from "./api";
 import { ask, copy, Modal } from "./ui";
 type AuditPage = {
@@ -22,42 +22,63 @@ export function Audit() {
       records.length ? JSON.stringify(records, null, 2) : "未找到该请求",
     );
   }
-  async function load(nextCursor?: number | null, append = false) {
-    setLoading(true);
-    try {
-      const r = await api<AuditPage>("audit", {
-        ...(nextCursor ? { cursor: nextCursor } : {}),
-        limit: 50,
-      });
-      setRows((old) => (append ? [...old, ...r.entries] : r.entries));
-      setCursor(r.cursor);
-      setHasMore(r.hasMore);
-      setOptions(r.filters);
-    } finally {
-      setLoading(false);
-    }
-  }
+  const seq = useRef(0);
+  const [error, setError] = useState("");
+  const load = useCallback(
+    async (nextCursor?: number | null, append = false) => {
+      const id = ++seq.current;
+      setError("");
+      if (!append) {
+        setRows([]);
+        setCursor(null);
+        setHasMore(false);
+      }
+      setLoading(true);
+      try {
+        const r = await api<AuditPage>("audit", {
+          ...(nextCursor ? { cursor: nextCursor } : {}),
+          ...filter,
+          limit: 50,
+        });
+        if (id !== seq.current) return;
+        setRows((old) => (append ? [...old, ...r.entries] : r.entries));
+        setCursor(r.cursor);
+        setHasMore(r.hasMore);
+        setOptions(r.filters);
+      } catch (e) {
+        if (id === seq.current)
+          setError(e instanceof Error ? e.message : "加载失败");
+      } finally {
+        if (id === seq.current) setLoading(false);
+      }
+    },
+    [filter],
+  );
   useEffect(() => {
     void load();
-  }, []);
+  }, [load]);
   const cols = ["actor", "host", "action", "result"] as const;
-  const visible = rows.filter((r) =>
-    cols.every((k) => !filter[k] || filter[k] === r[k]),
-  );
+  const labels = ["客户端", "设备", "操作", "结果"];
   return (
     <section>
       <header className="audit-bar">
         {cols.map((k, i) => (
           <select
             key={k}
+            aria-label={labels[i]}
+            value={filter[k] || ""}
+            title={filter[k] || labels[i]}
             onChange={(e) => set({ ...filter, [k]: e.target.value })}
           >
-            <option value="">{["客户端", "设备", "操作", "结果"][i]}</option>
+            <option value="">{labels[i]}</option>
             {(options[k] ?? []).map((v) => (
               <option key={v}>{v}</option>
             ))}
           </select>
         ))}
+        {Object.values(filter).some(Boolean) && (
+          <button onClick={() => set({})}>清空筛选</button>
+        )}
         <form
           className="audit-search"
           onSubmit={async (e) => {
@@ -83,52 +104,71 @@ export function Audit() {
           <button onClick={() => copy(report)}>复制详情</button>
         </Modal>
       )}
-      <table>
-        <thead>
-          <tr>
-            {["时间", "客户端", "设备", "操作", "结果", "请求 ID"].map((s) => (
-              <th key={s}>{s}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {visible.map((r) => (
-            <tr key={r.rowid}>
-              <td>{new Date(r.t).toLocaleString()}</td>
-              {cols.map((k) => (
-                <td key={k}>{r[k]}</td>
-              ))}
-              <td>
-                {r.requestId && (
-                  <button
-                    title={r.requestId}
-                    onClick={() => inspect(r.requestId!)}
-                  >
-                    {r.requestId.slice(0, 8)}
-                  </button>
-                )}
-              </td>
-            </tr>
-          ))}
-          {!visible.length && (
+      {error && (
+        <p role="alert">
+          {error}{" "}
+          <button onClick={() => void load(cursor, rows.length > 0)}>
+            重试
+          </button>
+        </p>
+      )}
+      <div className="audit-table">
+        <table aria-busy={loading}>
+          <thead>
             <tr>
-              <td colSpan={6}>暂无记录</td>
+              {["时间", "客户端", "设备", "操作", "结果", "请求 ID"].map(
+                (s) => (
+                  <th key={s}>{s}</th>
+                ),
+              )}
             </tr>
-          )}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.rowid}>
+                <td data-label="时间">{new Date(r.t).toLocaleString()}</td>
+                {cols.map((k, i) => (
+                  <td
+                    data-label={labels[i]}
+                    key={k}
+                    data-result={k === "result" ? r[k] : undefined}
+                  >
+                    {r[k]}
+                  </td>
+                ))}
+                <td data-label="请求 ID">
+                  {r.requestId && (
+                    <button
+                      title={r.requestId}
+                      onClick={() => inspect(r.requestId!)}
+                    >
+                      {r.requestId.slice(0, 8)}
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+            {!rows.length && !error && (
+              <tr>
+                <td colSpan={6}>
+                  {loading
+                    ? "加载中…"
+                    : Object.values(filter).some(Boolean)
+                      ? "没有匹配记录"
+                      : "暂无记录"}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
       <footer className="audit-pager">
-        <span>
-          已加载 {rows.length} 条
-          {Object.values(filter).some(Boolean)
-            ? "，筛选后 " + visible.length + " 条"
-            : ""}
-        </span>
+        <span>已加载 {rows.length} 条</span>
         <button
           disabled={!hasMore || loading}
           onClick={() => void load(cursor ?? undefined, true)}
         >
-          {hasMore ? "加载更多" : "已到最早记录"}
+          {loading ? "加载中…" : hasMore ? "加载更多" : "已到最早记录"}
         </button>
       </footer>
     </section>
@@ -202,15 +242,23 @@ export function Jobs({ host }: { host: string }) {
       </button>
       <div className="jobs">
         <div>
+          {!jobs.length && <div className="quiet">暂无后台任务</div>}
           {jobs.map((j) => (
             <article className={id === j.id ? "selected" : ""} key={j.id}>
-              <button onClick={() => setId(j.id)}>
-                {j.host} · {labels[j.state]} {j.exitCode}
+              <button aria-pressed={id === j.id} onClick={() => setId(j.id)}>
+                <strong>{j.host}</strong>
+                <small data-state={j.state}>
+                  {labels[j.state]} {j.exitCode}
+                </small>
               </button>
               {j.state === "running" && (
                 <button
                   onClick={async () => {
-                    if (await ask("停止任务？"))
+                    if (
+                      await ask(
+                        "停止 " + j.host + " 的任务 " + j.id.slice(0, 8) + "？",
+                      )
+                    )
                       await api("stop_job", { id: j.id });
                   }}
                 >
@@ -225,9 +273,11 @@ export function Jobs({ host }: { host: string }) {
             <button onClick={() => setFollow(!follow)}>
               {follow ? "暂停跟随" : "跟随输出"}
             </button>
-            <button onClick={() => copy(log)}>复制</button>
+            <button disabled={!log} onClick={() => copy(log)}>
+              复制
+            </button>
           </header>
-          <pre ref={pre}>{log || "暂无输出"}</pre>
+          <pre ref={pre}>{id ? log || "暂无输出" : "选择任务查看输出"}</pre>
         </div>
       </div>
       {open && (

@@ -92,7 +92,7 @@ const auditRequest = db.prepare(
 );
 // rowid 游标分页：新记录插入不影响已翻页面的位置，游标传上一页最后一行的 rowid。
 const auditPage = db.prepare(
-  "select rowid,t,actor,host,action,result,requestId from audit where rowid<? order by rowid desc limit ?",
+  "select rowid,t,actor,host,action,result,requestId from audit where rowid<? and (? is null or actor=?) and (? is null or host=?) and (? is null or action=?) and (? is null or result=?) order by rowid desc limit ?",
 );
 // 筛选选项按固定列名预编译（列名来自代码常量，非外部输入）
 const auditFilterCols = ["actor", "host", "action", "result"] as const;
@@ -238,8 +238,13 @@ const app = Bun.serve<{ id: string; login: string }>({
           .max(200)
           .default(50)
           .parse(p.limit);
+        const filters = auditFilterCols.flatMap((col) => {
+          const value = z.string().optional().parse(p[col]) || null;
+          return [value, value];
+        });
         const rows = auditPage.all(
           cursor ?? Number.MAX_SAFE_INTEGER,
+          ...filters,
           limit + 1,
         ) as Record<string, unknown>[];
         const hasMore = rows.length > limit;

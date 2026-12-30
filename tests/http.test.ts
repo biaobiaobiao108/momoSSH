@@ -251,6 +251,17 @@ test("admin and MCP lifecycle", async () => {
     const bigPage = JSON.parse(
       await (await post("audit", { limit: 200 })).text(),
     ) as { entries: { action: string; requestId: string }[] };
+    const filtered = (await (
+      await post("audit", { action: "exec_batch", limit: 1 })
+    ).json()) as { entries: unknown[] };
+    expect(filtered.entries).toEqual(
+      bigPage.entries.filter((r) => r.action === "exec_batch").slice(0, 1),
+    );
+    expect(
+      await (
+        await post("audit", { host: "missing", action: "exec_batch" })
+      ).json(),
+    ).toMatchObject({ entries: [], hasMore: false });
     const record = bigPage.entries.find((r) => r.action === "exec_batch")!;
     // rowid 游标续页不重复首屏条目
     const nextPage = JSON.parse(
