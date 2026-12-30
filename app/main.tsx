@@ -1,3 +1,4 @@
+import { single, selectPane, closePane } from "./panes";
 import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -87,6 +88,7 @@ function Grip({ axis }: { axis: "x" | "y" }) {
         const el = e.currentTarget;
         const n =
           parseFloat(el.parentElement!.style.getPropertyValue("--ratio")) || 50;
+        if (e.key.startsWith("Arrow")) e.preventDefault();
         if (["ArrowRight", "ArrowDown"].includes(e.key)) set(el, n + 5);
         if (["ArrowLeft", "ArrowUp"].includes(e.key)) set(el, n - 5);
       }}
@@ -102,15 +104,13 @@ function App() {
     [host, setHost] = useState(""),
     [tabs, setTabs] = useState<Tab[]>([]),
     [live, setLive] = useState<Tab[]>([]),
-    [active, setActive] = useState(""),
+    [panes, setPanes] = useState(single("")),
     [panel, setPanel] = useState(""),
     [edit, setEdit] = useState<Partial<Host>>({}),
     [query, setQuery] = useState(""),
     [secret, setSecret] = useState(false),
     [collapsed, setCollapsed] = useState(false),
     [mobile, setMobile] = useState(false),
-    [split, setSplit] = useState(""),
-    [partnerId, setPartnerId] = useState(""),
     [side, setSide] = useState(false),
     [offline, setOffline] = useState<string[]>([]),
     [prefs, setPrefs] = useState<Prefs>(() => ({
@@ -143,6 +143,59 @@ function App() {
     return () => ob.disconnect();
   }, [page, state, prefs.compact, loading]);
   const [visited, visit] = useState<string[]>([]);
+  const { active, partner: partnerId, right } = panes;
+  const split = !!partnerId;
+  const tabStrip = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (page === "终端")
+      tabStrip.current
+        ?.querySelector(".selected")
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [page, active]);
+  const recent = useRef<string[]>([]);
+  function select(t: Tab) {
+    recent.current = [t.id, ...recent.current.filter((id) => id !== t.id)];
+    setPanes((old) => selectPane(old, t.id));
+    setHost(t.host);
+  }
+  function removeTab(id: string) {
+    const rest = tabs.filter((t) => t.id !== id);
+    recent.current = recent.current.filter((x) => x !== id);
+    setTabs((old) => old.filter((t) => t.id !== id));
+    setPanes((old) => closePane(old, id, rest[0]?.id || ""));
+    if (active === id)
+      setHost((rest.find((t) => t.id === partnerId) || rest[0])?.host || "");
+  }
+  async function toggleSplit() {
+    if (split) {
+      setPanes(single(active));
+      return;
+    }
+    const other = recent.current.find(
+      (id) =>
+        id !== active && !offline.includes(id) && tabs.some((t) => t.id === id),
+    );
+    if (other) {
+      setPanes({ ...single(active), partner: other });
+      return;
+    }
+    const source = tabs.find((t) => t.id === active);
+    if (!source || busy) return;
+    setBusy(source.host);
+    try {
+      const t = await api<Tab>("open_session", { host: source.host });
+      setLive((old) => [...old, t]);
+      setTabs((old) => [...old, t]);
+      recent.current.push(t.id);
+      setPanes((old) =>
+        old.active === source.id && !old.partner
+          ? { ...single(source.id), partner: t.id }
+          : old,
+      );
+    } finally {
+      setBusy("");
+    }
+  }
   const shown =
     page === "终端" && side
       ? tabs.find((t) => t.id === active)?.host
@@ -257,10 +310,15 @@ function App() {
               type="password"
               name="password"
               autoComplete="current-password"
+              aria-label="管理员密码"
               placeholder="管理员密码"
             />
           </label>
-          {error && <small className="danger">{error}</small>}
+          {error && (
+            <small role="alert" className="danger">
+              {error}
+            </small>
+          )}
           <button disabled={!!busy} className="primary">
             {busy ? (
               <LoaderCircle className="spin" />
@@ -300,8 +358,7 @@ function App() {
   function open(t: Tab) {
     setOffline((old) => old.filter((id) => id !== t.id));
     setTabs((old) => [...old.filter((x) => x.id !== t.id), t]);
-    setActive(t.id);
-    setHost(t.host);
+    select(t);
     go("终端");
     setPanel("");
   }
@@ -415,6 +472,7 @@ function App() {
     <label className="search">
       <Search />
       <input
+        aria-label="搜索设备"
         placeholder="搜索设备"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
@@ -462,12 +520,12 @@ function App() {
               {list?.map((h) => (
                 <button
                   key={h.id}
+                  title={h.id}
                   disabled={!h.enabled}
                   onClick={() => {
                     const t = tabs.find((x) => x.host === h.id);
                     if (t) {
-                      setActive(t.id);
-                      setHost(t.host);
+                      select(t);
                       go("终端");
                     } else void connect(h.id);
                   }}
@@ -552,8 +610,7 @@ function App() {
                           !offline.includes(t.id) &&
                           tabs.some((x) => x.id === t.id)
                         ) {
-                          setActive(t.id);
-                          setHost(t.host);
+                          select(t);
                           go("终端");
                         } else open(t);
                       }}
@@ -579,9 +636,7 @@ function App() {
                         )
                           return;
                         await api("close_session", { id: t.id });
-                        setTabs((old) => old.filter((x) => x.id !== t.id));
-                        if (active === t.id)
-                          setActive(tabs.find((x) => x.id !== t.id)?.id || "");
+                        removeTab(t.id);
                         previews.current.delete(t.id);
                         await reload();
                       }}
@@ -640,8 +695,8 @@ function App() {
                 {filtered.map((h) => (
                   <article key={h.id} className="device">
                     <div className="badge">{device(h)}</div>
-                    <div>
-                      <strong>{h.id}</strong>
+                    <div title={h.username + "@" + h.address + " · " + h.port}>
+                      <strong title={h.id}>{h.id}</strong>
                       <small>
                         {h.username}@{h.address} · {h.port}
                       </small>
@@ -721,75 +776,52 @@ function App() {
         <div className="desk" hidden={page !== "终端" && page !== "文件"}>
           <div className="workspace" hidden={page !== "终端"}>
             <header>
-              {tabs.map((t) => (
-                <span
-                  key={t.id}
-                  className={"tab" + (active === t.id ? " selected" : "")}
-                >
-                  <button
-                    className="thost"
-                    onClick={() => {
-                      if (split && t.id === partnerId) {
-                        setPartnerId(active);
-                        setActive(t.id);
-                      } else if (split && t.id !== active) {
-                        setPartnerId(t.id);
-                      } else {
-                        setActive(t.id);
-                      }
-                      setHost(t.host);
-                    }}
+              <div className="tabs" ref={tabStrip}>
+                {tabs.map((t) => (
+                  <span
+                    key={t.id}
+                    className={"tab" + (active === t.id ? " selected" : "")}
                   >
-                    {t.host}
-                  </button>
-                  <button
-                    className="tx"
-                    aria-label="关闭标签"
-                    onClick={async () => {
-                      const b = await ask(t.host, undefined, [
-                        "仅断开",
-                        "结束会话",
-                      ]);
-                      if (!b) return;
-                      previews.current.delete(t.id);
-                      if (b === "结束会话")
-                        await api("close_session", { id: t.id });
-                      setTabs(tabs.filter((x) => x !== t));
-                      if (partnerId === t.id) {
-                        setPartnerId("");
-                        setSplit("");
-                      }
-                      if (active === t.id) {
-                        const rest = tabs.filter((x) => x.id !== t.id);
-                        const next =
-                          rest.find((x) => x.id === partnerId) || rest[0];
-                        const restPartner = rest.find((x) => x.id !== next?.id);
-                        setActive(next?.id || "");
-                        setPartnerId(restPartner?.id || "");
-                        if (!restPartner) setSplit("");
-                        if (next) setHost(next.host);
-                      }
-                    }}
-                  >
-                    <X />
-                  </button>
-                </span>
-              ))}
-              <i />
-              <button onClick={() => setSide(!side)}>
+                    <button
+                      className="thost"
+                      title={t.host + " · " + t.id.slice(0, 5)}
+                      onClick={() => {
+                        select(t);
+                      }}
+                    >
+                      {offline.includes(t.id) ? "断开 · " : ""}
+                      {t.host} · {t.id.slice(0, 5)}
+                    </button>
+                    <button
+                      className="tx"
+                      aria-label={"关闭标签 " + t.host + " " + t.id.slice(0, 5)}
+                      onClick={async () => {
+                        const b = await ask(t.host, undefined, [
+                          "仅断开",
+                          "结束会话",
+                        ]);
+                        if (!b) return;
+                        previews.current.delete(t.id);
+                        if (b === "结束会话")
+                          await api("close_session", { id: t.id });
+                        removeTab(t.id);
+                      }}
+                    >
+                      <X />
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <button aria-pressed={side} onClick={() => setSide(!side)}>
                 <Folder />
                 文件
               </button>
               <button
-                disabled={!tabs.some((x) => x.id !== active)}
-                onClick={() => {
-                  if (split) {
-                    setSplit("");
-                  } else {
-                    setSplit("row");
-                    setPartnerId(tabs.find((x) => x.id !== active)?.id || "");
-                  }
-                }}
+                disabled={
+                  !active || !!busy || (!split && offline.includes(active))
+                }
+                aria-pressed={split}
+                onClick={toggleSplit}
               >
                 <Columns2 />
                 分屏
@@ -802,7 +834,7 @@ function App() {
                 <button onClick={() => go(home)}>选择设备或恢复会话</button>
               </div>
             )}
-            <div className={"panes " + split}>
+            <div className="panes">
               {tabs.map((t) => (
                 <div
                   key={t.id}
@@ -813,9 +845,19 @@ function App() {
                   }
                   className={
                     "pane " +
-                    (split ? (t.id === active ? "left" : "right") : "")
+                    (split
+                      ? (t.id === active) !== right
+                        ? "left"
+                        : "right"
+                      : "")
                   }
-                  onPointerDown={() => setHost(t.host)}
+                  data-active={active === t.id}
+                  onPointerDown={() => {
+                    if (active !== t.id || host !== t.host) select(t);
+                  }}
+                  onFocus={() => {
+                    if (active !== t.id) select(t);
+                  }}
                 >
                   {offline.includes(t.id) && (
                     <button onClick={() => connect(t.host)}>
@@ -827,6 +869,9 @@ function App() {
                       fallback={<div className="status">连接中</div>}
                     >
                       <Shell
+                        focus={
+                          active === t.id && page === "终端" ? panes : null
+                        }
                         tab={t}
                         account={hosts.find((h) => h.id === t.host)?.username}
                         previews={previews.current}
@@ -861,14 +906,18 @@ function App() {
         {page === "凭据" && (
           <section>
             {state.keys.map((k) => (
-              <article key={k}>
+              <article className="credential" key={k}>
                 <KeyRound />
-                {k}
+                <strong>{k}</strong>
                 <small>
                   {hosts.filter((h) => h.credential === k).length} 台设备
                 </small>
                 <i />
-                <button className="danger" onClick={() => remove("key", k)}>
+                <button
+                  className="danger"
+                  aria-label={"删除凭据 " + k}
+                  onClick={() => remove("key", k)}
+                >
                   删除
                 </button>
               </article>
@@ -882,13 +931,14 @@ function App() {
           </section>
         )}
         {page === "设置" && (
-          <section>
+          <section className="settings">
             <h3>外观</h3>
             <article>
               主题
               <i />
               <select
                 value={prefs.theme}
+                aria-label="主题"
                 onChange={(e) => pref({ theme: e.target.value })}
               >
                 <option value="system">跟随系统</option>
@@ -902,6 +952,7 @@ function App() {
               <input
                 type="checkbox"
                 checked={prefs.compact}
+                aria-label="紧凑侧栏"
                 onChange={(e) => pref({ compact: e.target.checked })}
               />
             </article>
@@ -911,6 +962,7 @@ function App() {
               <input
                 type="checkbox"
                 checked={prefs.reduce}
+                aria-label="减少动态效果"
                 onChange={(e) => pref({ reduce: e.target.checked })}
               />
             </article>
@@ -921,6 +973,7 @@ function App() {
                 <i />
                 <input
                   type="range"
+                  aria-label={k === "size" ? "字号" : "行高"}
                   min={k === "size" ? 11 : 1}
                   max={k === "size" ? 24 : 2}
                   step={k === "size" ? 1 : 0.05}
@@ -934,6 +987,7 @@ function App() {
               <i />
               <select
                 value={prefs.cursor}
+                aria-label="光标"
                 onChange={(e) =>
                   pref({ cursor: e.target.value as Prefs["cursor"] })
                 }
@@ -968,6 +1022,7 @@ function App() {
               {filtered.map((h) => (
                 <button
                   key={h.id}
+                  title={h.id}
                   disabled={!h.enabled}
                   onClick={() => connect(h.id)}
                 >

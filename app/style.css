@@ -51,6 +51,8 @@
   --end-ink: #bad2d5;
   --shadow: 0 8px 26px #102c4210,0 1px 3px #102c4209;
   --ease: cubic-bezier(.2,.8,.2,1);
+  --field: 40px;
+  --radius: 9px;
   --fast: 140ms;
   --move: 210ms;
   --sheet: 280ms;
@@ -116,7 +118,7 @@ summary {
   font: inherit;
   color: inherit;
   border: none;
-  border-radius: 9px;
+  border-radius: var(--radius);
   background: transparent;
   transition:
     background-color var(--fast),
@@ -154,12 +156,12 @@ summary:hover {
 }
 button:active:not(:disabled),
 summary:active {
-  transform: scale(0.94);
+  transform: scale(0.98);
   box-shadow: var(--press-shadow);
 }
 :focus-visible,
 .search:focus-within {
-  outline: 3px solid var(--focus-ring);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 button:disabled {
@@ -185,15 +187,18 @@ button:disabled {
 }
 input:not([type="checkbox"], [type="range"]),
 select,
-textarea,
+textarea:not(.xterm-helper-textarea),
 .search {
   border: 1px solid var(--line);
-  padding: 9px 11px;
-  background: var(--wash);
+  padding: 6px 12px;
+  line-height: 1.5;
+  min-height: var(--field);
+  border-radius: var(--radius);
+  background: var(--paper);
   min-width: 0;
 }
 input:not([type="checkbox"], [type="range"]),
-textarea {
+textarea:not(.xterm-helper-textarea) {
   width: 100%;
 }
 input[type="checkbox"] {
@@ -203,6 +208,7 @@ input[type="checkbox"] {
 }
 .search input:not([type="checkbox"]) {
   border: 0;
+  min-height: 1.5em;
   outline: 0;
   padding: 0;
   background: transparent;
@@ -226,9 +232,9 @@ input[type="checkbox"] {
   background: var(--glow-welcome), var(--base);
 }
 .login {
-  padding: 42px 34px;
+  padding: 32px;
   width: min(388px, 92vw);
-  border-radius: 28px;
+  border-radius: 20px;
   background: var(--glass);
   box-shadow: var(--login-shadow);
   backdrop-filter: blur(28px);
@@ -240,12 +246,11 @@ input[type="checkbox"] {
   filter: var(--accent-drop);
 }
 .login p {
-  margin: -14px 0 10px;
+  margin: -8px 0 8px;
 }
 .login .search,
 .login button {
-  height: 46px;
-  border-radius: 12px;
+  min-height: 46px;
   font-size: 15px;
 }
 .login .search {
@@ -299,7 +304,7 @@ aside .selected svg {
 }
 aside .search {
   margin-bottom: 16px;
-  min-height: 34px;
+  min-height: 36px;
 }
 nav {
   flex: 1;
@@ -347,15 +352,19 @@ main {
   overflow: hidden;
 }
 .toolbar {
-  padding: 14px 26px;
+  padding: 12px clamp(20px, 2.5vw, 48px);
   min-height: 68px;
+  flex: none;
   border-bottom: 1px solid var(--line);
   background: var(--glass);
   backdrop-filter: blur(18px);
   z-index: 2;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .toolbar .search {
   width: 208px;
+  max-width: 100%;
 }
 .toolbar select {
   max-width: 34%;
@@ -365,7 +374,7 @@ section {
   min-height: 0;
   min-width: 0;
   overflow: auto;
-  padding: 24px clamp(22px, 4vw, 72px);
+  padding: 24px clamp(20px, 2.5vw, 48px);
   animation: enter var(--move) var(--ease);
 }
 .workspace span.tab {
@@ -438,7 +447,7 @@ article,
   border: 1px solid var(--line);
   background: var(--paper);
   border-radius: 15px;
-  padding: 16px 18px;
+  padding: 14px 16px;
   box-shadow: var(--card-shadow);
   overflow-wrap: anywhere;
 }
@@ -524,7 +533,7 @@ article + article {
 }
 .device:hover {
   box-shadow: var(--shadow);
-  transform: translateY(-2px);
+  border-color: var(--mint);
 }
 .device:has(details[open]) {
   z-index: 3;
@@ -598,7 +607,7 @@ dialog::backdrop,
 }
 dialog > div {
   padding: 24px;
-  gap: 18px;
+  gap: 16px;
 }
 dialog header {
   justify-content: space-between;
@@ -623,7 +632,7 @@ dialog:has(.cm-mergeView) {
 form {
   gap: 16px;
 }
-form label {
+form label:not(.search):not(:has(input[type="checkbox"])) {
   display: grid;
   gap: 6px;
   font-weight: 500;
@@ -671,18 +680,19 @@ section > header,
 .jobs header,
 .crumb {
   padding: 9px 4px;
-  overflow: auto;
+  flex-wrap: wrap;
   flex: none;
 }
 .workspace > header {
-  padding: 5px 10px 0;
+  flex-wrap: nowrap;
+  padding: 4px 8px 0;
   gap: 4px;
   border-bottom: 1px solid var(--line);
 }
-.workspace span {
+.workspace .tab {
   display: flex;
   align-items: center;
-  border-radius: 9px;
+  border-radius: var(--radius);
   animation: enter var(--move) var(--ease);
 }
 .panes {
@@ -747,10 +757,9 @@ section > header,
 }
 .files form {
   flex-direction: row;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-bottom: 10px;
-}
-.files input[type="file"] {
-  max-width: 260px;
 }
 .files article {
   padding: 5px 10px;
@@ -758,16 +767,25 @@ section > header,
 .files article > button {
   overflow: hidden;
   justify-content: start;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  flex: 1;
 }
 .files article small {
   margin-left: auto;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .files article svg {
   color: var(--mint);
 }
-.files article:last-child {
+.files article:last-child:has(details[open]) {
   margin-bottom: 220px;
+}
+.files article:last-child {
+  margin-bottom: 16px;
 }
 .editor {
   background: var(--paper);
@@ -785,33 +803,59 @@ section > header,
   gap: 8px;
   flex-wrap: wrap;
 }
-.audit-bar select,
+
+.audit-bar select {
+  max-width: 100%;
+  flex: 1 1 120px;
+  min-width: min(112px, 100%);
+  max-inline-size: min(240px, 100%);
+}
+.audit-search {
+  flex: 1 1 200px;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  max-width: 340px;
+}
+.audit-search input {
+  flex: 1;
+  width: 0;
+}
 .audit-bar button {
-  height: 36px;
+  min-height: var(--field);
+}
+.audit-table {
+  overflow: auto;
+  margin-top: 12px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 15px;
+}
+.audit-table th {
+  background: var(--wash);
+}
+.audit-table tbody tr:hover {
+  background: var(--wash);
+}
+.audit-table td:last-child button,
+.audit-table td:nth-child(4) {
+  font-family: monospace;
+}
+[data-result="ok"] {
+  color: var(--mint);
+}
+[data-result="error"],
+[role="alert"] {
+  color: var(--danger);
 }
 .audit-pager {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 12px;
-  padding: 10px 4px;
+  padding: 12px 0;
   color: var(--muted);
   font-size: 12px;
-}
-.audit-pager button {
-  height: 36px;
-}
-.audit-search {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  height: 36px;
-}
-.audit-search input {
-  width: 16ch;
-  height: 36px;
-}
-.audit-search button {
-  height: 36px;
 }
 table {
   width: 100%;
@@ -830,8 +874,8 @@ th {
 }
 .jobs {
   display: grid;
-  grid-template-columns: 1fr 2fr;
-  gap: 18px;
+  grid-template-columns: minmax(200px, 1fr) minmax(0, 2fr);
+  gap: 16px;
   margin-top: 16px;
 }
 .jobs > div {
@@ -901,14 +945,15 @@ pre {
   .toolbar {
     padding: 8px;
     min-height: 56px;
-    gap: 3px;
+    gap: 4px;
   }
   .toolbar h2 {
     font-size: 16px;
     white-space: nowrap;
   }
   .toolbar .search {
-    display: none;
+    order: 3;
+    flex: 1 0 100%;
   }
   section {
     padding: 14px;
@@ -935,12 +980,6 @@ pre {
   }
   .toolbar button {
     padding-inline: 8px;
-  }
-  .files {
-    padding: 10px;
-  }
-  .files input[type="file"] {
-    max-width: 100%;
   }
 }
 .reduce * {
@@ -990,12 +1029,11 @@ pre {
   order: 2;
 }
 .desk:has(> .grip) > .workspace,
-.panes:has(> .grip) > .front {
+.panes > .left {
   flex: 0 0 var(--ratio);
 }
 .panes .left {
   order: 0;
-  flex: 0 0 var(--ratio);
 }
 .panes .right {
   order: 2;
@@ -1121,9 +1159,6 @@ nav {
   .collapsed aside:not(:focus-within) {
     margin-left: 0;
   }
-  .toolbar {
-    overflow-x: auto;
-  }
 }
 @media (max-width: 480px) {
   .drawer {
@@ -1136,9 +1171,6 @@ nav {
     margin: auto 0 0;
     border-radius: 20px 20px 0 0;
     animation-name: sheet;
-  }
-  .files input[type="file"] {
-    margin: 8px 0;
   }
   .files .crumb {
     white-space: nowrap;
@@ -1198,4 +1230,281 @@ nav {
 }
 .reduce .workspace span.selected:after {
   animation: none;
+}
+
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+.compact aside {
+  --field: 36px;
+}
+.search:focus-within,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  border-color: var(--mint);
+}
+.tabs {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  gap: 4px;
+  align-self: end;
+  padding: 4px 0;
+  scrollbar-width: thin;
+}
+.tabs .tab {
+  flex: none;
+}
+.tabs .thost,
+.thead b {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 22ch;
+}
+.tab:focus-within .tx {
+  opacity: 1;
+}
+button[aria-pressed="true"] {
+  background: var(--soft);
+  color: var(--mint);
+}
+.panes:has(.grip) .pane[data-active="true"] {
+  box-shadow: inset 0 2px var(--mint);
+}
+.pane {
+  overflow: hidden;
+}
+.shell {
+  min-width: 0;
+  overflow: hidden;
+}
+.grip:active {
+  transform: none;
+}
+.settings {
+  width: min(100%, 800px);
+  align-self: center;
+}
+.settings h3:first-child {
+  margin-top: 0;
+}
+.settings article {
+  border-radius: var(--radius);
+  padding: 12px 16px;
+}
+.settings input[type="range"] {
+  max-width: 50%;
+}
+.jobs article {
+  flex-wrap: wrap;
+  padding: 6px;
+  gap: 4px;
+}
+.jobs pre {
+  margin: 0;
+}
+.files form input:not([type="file"]) {
+  flex: 1 1 160px;
+}
+.files.dragging {
+  outline: 2px dashed var(--mint);
+  outline-offset: -6px;
+  background: var(--soft);
+}
+.crumb {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+dialog footer,
+form footer {
+  flex-wrap: wrap;
+}
+@media (max-width: 850px) {
+  :root {
+    --field: 44px;
+  }
+  .toolbar button,
+  .audit-bar button,
+  aside button,
+  .workspace > header > button {
+    min-height: 44px;
+  }
+  .workspace .tx {
+    opacity: 1;
+  }
+  .workspace > header > button {
+    padding: 6px;
+  }
+  .toolbar select {
+    max-width: 100%;
+    flex: 1 1 110px;
+  }
+  .files {
+    padding: 12px;
+  }
+  .audit-bar select {
+    max-inline-size: 100%;
+  }
+  .audit-pager {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 480px) {
+  .workspace > header {
+    flex-wrap: wrap;
+  }
+  .tabs {
+    flex-basis: 100%;
+  }
+  .toolbar {
+    gap: 4px;
+  }
+  .toolbar button {
+    padding: 6px 8px;
+  }
+  .audit-search {
+    max-width: 100%;
+    flex-basis: 55%;
+  }
+  .device footer {
+    flex-wrap: wrap;
+  }
+}
+
+.files header input {
+  flex: 1 1 140px;
+}
+.files header strong {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.files .editor {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.credential {
+  flex-wrap: wrap;
+}
+.credential strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.credential > svg {
+  color: var(--mint);
+}
+.jobs article > button:first-child {
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  align-items: start;
+  gap: 4px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.jobs [data-state="running"] {
+  color: var(--mint);
+}
+.jobs [data-state="failed"] {
+  color: var(--danger);
+}
+.jobs header {
+  justify-content: end;
+}
+dialog > div > header,
+dialog form > footer {
+  position: sticky;
+  z-index: 2;
+  background: var(--paper);
+  padding-block: 8px;
+}
+dialog > div > header {
+  top: 0;
+}
+dialog form > footer {
+  bottom: 0;
+}
+fieldset {
+  min-width: 0;
+}
+@media (max-width: 480px) {
+  dialog > div {
+    padding: 16px;
+  }
+  .toolbar h2 {
+    flex-shrink: 0;
+  }
+  .audit-bar select {
+    flex-basis: 40%;
+  }
+  .files article {
+    padding: 4px;
+  }
+}
+
+.files .file-actions {
+  padding: 4px 0;
+  gap: 4px;
+  border-block: 1px solid var(--line);
+}
+.file-actions button {
+  padding-inline: 8px;
+}
+.file-actions .tint {
+  margin-left: auto;
+}
+.toolbar .primary {
+  min-height: var(--field);
+}
+.audit-table {
+  container-type: inline-size;
+}
+@container (max-width:640px) {
+  .audit-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .audit-table table,
+  .audit-table tbody {
+    display: block;
+  }
+  .audit-table tr {
+    display: grid;
+    gap: 4px;
+    padding: 12px;
+  }
+  .audit-table tr + tr {
+    border-top: 1px solid var(--line);
+  }
+  .audit-table td {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    border: 0;
+    padding: 0;
+  }
+  .audit-table td[data-label]::before {
+    content: attr(data-label);
+    color: var(--muted);
+    font: 12px system-ui;
+    flex: 0 0 56px;
+  }
+  .audit-table td:empty {
+    display: none;
+  }
+  .audit-table td button {
+    padding: 0;
+    color: var(--mint);
+  }
 }

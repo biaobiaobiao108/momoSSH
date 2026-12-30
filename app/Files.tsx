@@ -1,7 +1,14 @@
 import React, { useRef, useEffect, useState } from "react";
 import { EditorView, basicSetup } from "codemirror";
 import { json } from "@codemirror/lang-json";
-import { Folder, File } from "lucide-react";
+import {
+  Folder,
+  File,
+  Upload,
+  FolderPlus,
+  FilePlus,
+  ArrowUp,
+} from "lucide-react";
 import { ask, toast, leave, dirty } from "./ui";
 import { api, b64decode, b64encode, download } from "./api";
 // MergeView 仅在保存确认时使用，动态加载避免浏览目录时拉取合并视图代码
@@ -102,10 +109,12 @@ export function Files({ host }: { host: string }) {
     view = useRef<EditorView | null>(null);
   const sequence = useRef(0);
   const [listing, setListing] = useState(false);
+  const [listError, setListError] = useState("");
   const ls = React.useCallback(
     async (p: string, cursor = 0, append = false) => {
       const n = ++sequence.current;
       setListing(true);
+      setListError("");
       try {
         setBackup("");
         const r = await api<{
@@ -125,6 +134,10 @@ export function Files({ host }: { host: string }) {
         setPath(p);
         setQuery("");
         setFile(undefined);
+      } catch (e) {
+        if (sequence.current === n)
+          setListError(e instanceof Error ? e.message : "读取目录失败");
+        throw e;
       } finally {
         if (sequence.current === n) setListing(false);
       }
@@ -196,8 +209,17 @@ export function Files({ host }: { host: string }) {
   return (
     <section
       className="files"
-      onDragOver={(e) => e.preventDefault()}
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (e.dataTransfer.types.includes("Files") && upload.current)
+          e.currentTarget.classList.add("dragging");
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null))
+          e.currentTarget.classList.remove("dragging");
+      }}
       onDrop={(e) => {
+        e.currentTarget.classList.remove("dragging");
         e.preventDefault();
         if (upload.current) {
           upload.current.files = e.dataTransfer.files;
@@ -234,7 +256,11 @@ export function Files({ host }: { host: string }) {
               void ls(path);
             }}
           >
-            <input value={path} onChange={(e) => setPath(e.target.value)} />
+            <input
+              aria-label="目录路径"
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+            />
             <button>打开目录</button>
           </form>
         </>
@@ -242,7 +268,7 @@ export function Files({ host }: { host: string }) {
       {file ? (
         <>
           <header>
-            {file.path}
+            <strong>{file.path}</strong>
             {modified ? " •" : ""}
             <button
               ref={save}
@@ -318,111 +344,139 @@ export function Files({ host }: { host: string }) {
         </>
       ) : (
         <>
-          <button onClick={() => ls(path + "/..")}>↑ 上一级</button>
-          <button
-            onClick={async () => {
-              const n = await ask("新目录名", "");
-              if (n) {
-                await api("manage_file", {
-                  host,
-                  path: path + "/" + n,
-                  op: "mkdir",
-                });
-                await ls(path);
-              }
-            }}
-          >
-            新建目录
-          </button>
-          <button
-            onClick={async () => {
-              const n = await ask("新文件名", "");
-              if (n) {
-                await api<{ backup: string }>("write_file", {
-                  host,
-                  path: path + "/" + n,
-                  data: "",
-                });
-                await ls(path);
-                await open(path + "/" + n);
-              }
-            }}
-          >
-            新建文件
-          </button>
-          <input
-            type="file"
-            multiple
-            ref={upload}
-            onChange={async (e) => {
-              const queue = Array.from(e.target.files ?? []);
-              for (const [index, f] of queue.entries()) {
-                if (!f) return;
-                e.target.value = "";
-                await transfer(
-                  index + 1 + "/" + queue.length + " " + f.name,
-                  async (signal, advance) => {
-                    const dest = path + "/" + f.name;
-                    let id: string | undefined,
-                      offset = 0;
-                    try {
-                      do {
-                        signal.throwIfAborted();
-                        const data = new Uint8Array(
-                          await f.slice(offset, offset + 1048576).arrayBuffer(),
-                        );
-                        const r = await api<{ id: string; offset: number }>(
-                          "upload_chunk",
-                          {
-                            host,
-                            path: dest,
-                            id,
-                            offset,
-                            data: b64encode(data),
-                            finish: offset + data.length === f.size,
-                          },
-                          signal,
-                        );
-                        id = r.id;
-                        offset = r.offset;
-                        advance(offset, f.size);
-                      } while (offset < f.size);
-                    } catch (e) {
-                      if (id) {
-                        // 末块可能已落盘只是响应丢失：先以 cancel 查询完成记录
-                        const c = await api<{ alreadyCompleted?: boolean }>(
-                          "upload_chunk",
-                          {
-                            host,
-                            path: dest,
-                            id,
-                            offset,
-                            data: "",
-                            cancel: true,
-                          },
-                        ).catch(() => undefined);
-                        if (c?.alreadyCompleted) return;
+          <header className="file-actions">
+            <button onClick={() => ls(path + "/..")}>
+              <ArrowUp />
+              上一级
+            </button>
+            <button
+              onClick={async () => {
+                const n = await ask("新目录名", "");
+                if (n) {
+                  await api("manage_file", {
+                    host,
+                    path: path + "/" + n,
+                    op: "mkdir",
+                  });
+                  await ls(path);
+                }
+              }}
+            >
+              <FolderPlus />
+              新建目录
+            </button>
+            <button
+              onClick={async () => {
+                const n = await ask("新文件名", "");
+                if (n) {
+                  await api<{ backup: string }>("write_file", {
+                    host,
+                    path: path + "/" + n,
+                    data: "",
+                  });
+                  await ls(path);
+                  await open(path + "/" + n);
+                }
+              }}
+            >
+              <FilePlus />
+              新建文件
+            </button>
+            <button className="tint" onClick={() => upload.current?.click()}>
+              <Upload />
+              上传文件
+            </button>
+            <input
+              hidden
+              type="file"
+              aria-label="上传文件"
+              multiple
+              ref={upload}
+              onChange={async (e) => {
+                const queue = Array.from(e.target.files ?? []);
+                for (const [index, f] of queue.entries()) {
+                  if (!f) return;
+                  e.target.value = "";
+                  await transfer(
+                    index + 1 + "/" + queue.length + " " + f.name,
+                    async (signal, advance) => {
+                      const dest = path + "/" + f.name;
+                      let id: string | undefined,
+                        offset = 0;
+                      try {
+                        do {
+                          signal.throwIfAborted();
+                          const data = new Uint8Array(
+                            await f
+                              .slice(offset, offset + 1048576)
+                              .arrayBuffer(),
+                          );
+                          const r = await api<{ id: string; offset: number }>(
+                            "upload_chunk",
+                            {
+                              host,
+                              path: dest,
+                              id,
+                              offset,
+                              data: b64encode(data),
+                              finish: offset + data.length === f.size,
+                            },
+                            signal,
+                          );
+                          id = r.id;
+                          offset = r.offset;
+                          advance(offset, f.size);
+                        } while (offset < f.size);
+                      } catch (e) {
+                        if (id) {
+                          // 末块可能已落盘只是响应丢失：先以 cancel 查询完成记录
+                          const c = await api<{ alreadyCompleted?: boolean }>(
+                            "upload_chunk",
+                            {
+                              host,
+                              path: dest,
+                              id,
+                              offset,
+                              data: "",
+                              cancel: true,
+                            },
+                          ).catch(() => undefined);
+                          if (c?.alreadyCompleted) return;
+                        }
+                        throw e;
                       }
-                      throw e;
-                    }
-                  },
-                );
-                await ls(path);
-              }
-            }}
-          />
+                    },
+                  );
+                  await ls(path);
+                }
+              }}
+            />
+          </header>
           <header>
             <input
+              aria-label="筛选文件"
               placeholder="筛选文件"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
-            <select value={sort} onChange={(e) => Sort(e.target.value)}>
+            <select
+              aria-label="文件排序"
+              value={sort}
+              onChange={(e) => Sort(e.target.value)}
+            >
               <option>名称</option>
               <option>大小</option>
               <option>修改时间</option>
             </select>
           </header>
+          {listError && <p role="alert">{listError}</p>}
+          {!listing &&
+            !listError &&
+            !rows.some((r) => r.filename.includes(query)) && (
+              <div className="quiet">
+                {query ? "已加载的文件中没有匹配项" : "目录为空"}
+              </div>
+            )}
           {rows
             .filter((r) => r.filename.includes(query))
             .sort((a, b) =>
@@ -454,7 +508,7 @@ export function Files({ host }: { host: string }) {
                     {(r.attrs.mode & 511).toString(8)} · {r.attrs.size} B
                   </small>
                   <details>
-                    <summary>•••</summary>
+                    <summary aria-label={"管理 " + r.filename}>•••</summary>
                     <div>
                       {!dir && (
                         <button

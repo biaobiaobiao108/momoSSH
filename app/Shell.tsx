@@ -1,15 +1,18 @@
+import type { Panes } from "./panes";
 import { useState, useEffect, useRef } from "react";
 import type { Tab, Prefs } from "./api";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 export function Shell({
+  focus,
   tab,
   prefs,
   lost,
   previews,
   account,
 }: {
+  focus: Panes | null;
   tab: Tab;
   prefs: Prefs;
   lost: () => void;
@@ -49,7 +52,11 @@ export function Shell({
     const ws = new WebSocket("/socket?id=" + tab.id);
     const encoder = new TextEncoder();
     function resize() {
-      if (ref.current?.clientWidth && ws.readyState === 1) {
+      if (
+        ref.current?.clientWidth &&
+        ref.current.clientHeight &&
+        ws.readyState === 1
+      ) {
         fit.fit();
         setSize(t.cols + " × " + t.rows);
         ws.send(t.cols + "," + t.rows);
@@ -59,7 +66,6 @@ export function Shell({
     ws.onopen = () => {
       set("已连接");
       resize();
-      t.focus();
     };
     ws.onmessage = (e) => {
       const d: unknown = e.data;
@@ -114,6 +120,9 @@ export function Shell({
       refit.current();
     }
   }, [prefs]);
+  useEffect(() => {
+    if (focus) term.current?.focus();
+  }, [focus]);
   return (
     <>
       <div
