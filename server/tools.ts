@@ -1194,9 +1194,13 @@ function register(server?: McpServer, actor = "") {
   tool(
     "upload_chunk",
     "分块上传",
-    "分块新建文件：首块不传 id 且 offset=0，后续传 id 与当前 offset；每块 data 为 base64。末块 finish=true 时校验整文件 sha256 后落盘，目标已存在则拒绝。cancel=true 取消并删除临时文件。",
+    "分块新建文件：首块不传 id 且 offset=0，可指定随机 firstId，响应丢失时用该值作为 id 取消或确认完成，后续传 id 与当前 offset；每块 data 为 base64。末块 finish=true 时校验整文件 sha256 后落盘，目标已存在则拒绝。cancel=true 取消并删除临时文件。",
     {
       ...file,
+      firstId: z
+        .string()
+        .regex(/^[a-f0-9]{64}$/)
+        .optional(),
       id: z
         .string()
         .regex(/^[a-f0-9]{64}$/)

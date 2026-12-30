@@ -1,3 +1,4 @@
+import { decodeFile } from "./fileText";
 import React, { useRef, useEffect, useState } from "react";
 import { EditorView, basicSetup } from "codemirror";
 import { json } from "@codemirror/lang-json";
@@ -65,6 +66,7 @@ export function Files({ host }: { host: string }) {
   }, []);
   const [backup, setBackup] = useState(""),
     [path, setPath] = useState("."),
+    [draft, setDraft] = useState("."),
     [rows, setRows] = useState<
       {
         filename: string;
@@ -77,6 +79,7 @@ export function Files({ host }: { host: string }) {
       hasMore: boolean;
     }>({ total: 0, hasMore: false }),
     [file, setFile] = useState<{
+      format: ReturnType<typeof decodeFile>;
       path: string;
       version: string;
       data: string;
@@ -108,15 +111,33 @@ export function Files({ host }: { host: string }) {
   const ed = useRef<HTMLDivElement>(null),
     view = useRef<EditorView | null>(null);
   const sequence = useRef(0);
+  const openAbort = useRef<AbortController | null>(null);
+  const directory = useRef(".");
+  const navigating = useRef(false);
+  useEffect(
+    () => () => {
+      sequence.current++;
+      openAbort.current?.abort();
+    },
+    [],
+  );
   const [listing, setListing] = useState(false);
   const [listError, setListError] = useState("");
   const ls = React.useCallback(
-    async (p: string, cursor = 0, append = false) => {
+    async (
+      p: string,
+      mode: "navigate" | "refresh" | "append" = "navigate",
+      cursor = 0,
+    ) => {
+      if (mode === "navigate") {
+        openAbort.current?.abort();
+        navigating.current = true;
+      } else if (navigating.current || directory.current !== p) return;
+      const append = mode === "append";
       const n = ++sequence.current;
       setListing(true);
       setListError("");
       try {
-        setBackup("");
         const r = await api<{
           entries: typeof rows;
           total: number;
@@ -131,15 +152,22 @@ export function Files({ host }: { host: string }) {
           cursor: r.cursor,
           hasMore: r.hasMore,
         });
-        setPath(p);
-        setQuery("");
-        setFile(undefined);
+        if (mode === "navigate") {
+          directory.current = p;
+          setPath(p);
+          setDraft(p);
+          setQuery("");
+        }
+        return true;
       } catch (e) {
-        if (sequence.current === n)
-          setListError(e instanceof Error ? e.message : "读取目录失败");
+        if (sequence.current !== n) return;
+        setListError(e instanceof Error ? e.message : "读取目录失败");
         throw e;
       } finally {
-        if (sequence.current === n) setListing(false);
+        if (sequence.current === n) {
+          navigating.current = false;
+          setListing(false);
+        }
       }
     },
     [host],
@@ -167,6 +195,7 @@ export function Files({ host }: { host: string }) {
           basicSetup,
           EditorView.updateListener.of((u) => {
             if (u.docChanged) {
+              file.format.update(u.changes, u.startState.doc);
               track(u.state.doc.toString());
             }
           }),
@@ -179,10 +208,11 @@ export function Files({ host }: { host: string }) {
       };
     }
   }, [file]);
-  const openSeq = useRef(0);
-  const openAbort = useRef<AbortController | null>(null);
+
   async function open(p: string) {
-    const n = ++openSeq.current;
+    sequence.current++;
+    navigating.current = false;
+    setListing(false);
     openAbort.current?.abort();
     const controller = new AbortController();
     openAbort.current = controller;
@@ -195,15 +225,19 @@ export function Files({ host }: { host: string }) {
         base64: true,
       },
       controller.signal,
-    );
-    // 慢响应不得覆盖后来打开的文件（序号守卫，与目录列表一致）
-    if (openSeq.current !== n) return;
+    ).catch((e: unknown) => {
+      if (!controller.signal.aborted) throw e;
+    });
+    if (!r || controller.signal.aborted) return;
     if (!r.version) throw Error("文件超过编辑上限，请下载");
     const bytes = b64decode(r.data);
+    const format = decodeFile(bytes);
+    setBackup("");
     setFile({
       ...r,
+      format,
       path: p,
-      data: new TextDecoder("utf8", { fatal: true }).decode(bytes),
+      data: format.data,
     });
   }
   return (
@@ -253,13 +287,13 @@ export function Files({ host }: { host: string }) {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              void ls(path);
+              void ls(draft);
             }}
           >
             <input
               aria-label="目录路径"
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
             />
             <button>打开目录</button>
           </form>
@@ -296,7 +330,7 @@ export function Files({ host }: { host: string }) {
                       host,
                       path: file.path,
                       version: baseline.current.version,
-                      data,
+                      data: file.format.encode(data),
                     },
                   );
                   if (view.current !== editor) return;
@@ -315,15 +349,31 @@ export function Files({ host }: { host: string }) {
               <button
                 disabled={saving}
                 onClick={async () => {
-                  if (!(await ask("用备份替换当前文件？"))) return;
-                  await api("restore_file", {
-                    host,
-                    path: file.path,
-                    version: baseline.current.version,
-                    backup,
-                  });
-                  setBackup("");
-                  await open(file.path);
+                  const editor = view.current;
+                  if (
+                    !(await ask(
+                      modified
+                        ? "放弃未保存的修改并恢复备份？"
+                        : "用备份替换当前文件？",
+                    ))
+                  )
+                    return;
+                  if (!editor || view.current !== editor) return;
+                  setSaving(true);
+                  editor.dom.inert = true;
+                  try {
+                    await api("restore_file", {
+                      host,
+                      path: file.path,
+                      version: baseline.current.version,
+                      backup,
+                    });
+                    setBackup("");
+                    if (view.current === editor) await open(file.path);
+                  } finally {
+                    editor.dom.inert = false;
+                    setSaving(false);
+                  }
                 }}
               >
                 恢复备份
@@ -358,7 +408,7 @@ export function Files({ host }: { host: string }) {
                     path: path + "/" + n,
                     op: "mkdir",
                   });
-                  await ls(path);
+                  await ls(path, "refresh");
                 }
               }}
             >
@@ -367,15 +417,17 @@ export function Files({ host }: { host: string }) {
             </button>
             <button
               onClick={async () => {
+                openAbort.current?.abort();
                 const n = await ask("新文件名", "");
                 if (n) {
+                  const before = sequence.current;
                   await api<{ backup: string }>("write_file", {
                     host,
                     path: path + "/" + n,
                     data: "",
                   });
-                  await ls(path);
-                  await open(path + "/" + n);
+                  if (sequence.current !== before) return;
+                  if (await ls(path, "refresh")) await open(path + "/" + n);
                 }
               }}
             >
@@ -401,6 +453,10 @@ export function Files({ host }: { host: string }) {
                     index + 1 + "/" + queue.length + " " + f.name,
                     async (signal, advance) => {
                       const dest = path + "/" + f.name;
+                      const firstId = Array.from(
+                        crypto.getRandomValues(new Uint8Array(32)),
+                        (b) => b.toString(16).padStart(2, "0"),
+                      ).join("");
                       let id: string | undefined,
                         offset = 0;
                       try {
@@ -417,6 +473,7 @@ export function Files({ host }: { host: string }) {
                               host,
                               path: dest,
                               id,
+                              firstId: id ? undefined : firstId,
                               offset,
                               data: b64encode(data),
                               finish: offset + data.length === f.size,
@@ -428,26 +485,24 @@ export function Files({ host }: { host: string }) {
                           advance(offset, f.size);
                         } while (offset < f.size);
                       } catch (e) {
-                        if (id) {
-                          // 末块可能已落盘只是响应丢失：先以 cancel 查询完成记录
-                          const c = await api<{ alreadyCompleted?: boolean }>(
-                            "upload_chunk",
-                            {
-                              host,
-                              path: dest,
-                              id,
-                              offset,
-                              data: "",
-                              cancel: true,
-                            },
-                          ).catch(() => undefined);
-                          if (c?.alreadyCompleted) return;
-                        }
+                        // 首块或末块可能已落盘只是响应丢失：先以 cancel 查询完成记录
+                        const c = await api<{ alreadyCompleted?: boolean }>(
+                          "upload_chunk",
+                          {
+                            host,
+                            path: dest,
+                            id: id ?? firstId,
+                            offset,
+                            data: "",
+                            cancel: true,
+                          },
+                        ).catch(() => undefined);
+                        if (c?.alreadyCompleted) return;
                         throw e;
                       }
                     },
                   );
-                  await ls(path);
+                  await ls(path, "refresh");
                 }
               }}
             />
@@ -552,7 +607,7 @@ export function Files({ host }: { host: string }) {
                               op: "rename",
                               to,
                             });
-                            await ls(path);
+                            await ls(path, "refresh");
                           }
                         }}
                       >
@@ -570,7 +625,7 @@ export function Files({ host }: { host: string }) {
                                 toHost,
                                 to,
                               });
-                              await ls(path);
+                              await ls(path, "refresh");
                             }
                           }}
                         >
@@ -585,7 +640,7 @@ export function Files({ host }: { host: string }) {
                               path: p,
                               op: dir ? "rmdir" : "unlink",
                             });
-                            await ls(path);
+                            await ls(path, "refresh");
                           }
                         }}
                       >
@@ -599,7 +654,7 @@ export function Files({ host }: { host: string }) {
           {listingMeta.hasMore && (
             <button
               disabled={listing}
-              onClick={() => void ls(path, listingMeta.cursor ?? 0, true)}
+              onClick={() => void ls(path, "append", listingMeta.cursor ?? 0)}
             >
               加载更多（已加载 {rows.length} / {listingMeta.total} 项）
             </button>

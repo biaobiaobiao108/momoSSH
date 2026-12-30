@@ -13,7 +13,15 @@ import {
 } from "./store";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { invoke, mcp, message } from "./tools";
-import { buffered, checkJumps, connect, reset, sessions, resize } from "./ssh";
+import {
+  attachWriter,
+  buffered,
+  checkJumps,
+  connect,
+  reset,
+  sessions,
+  resize,
+} from "./ssh";
 import { z } from "zod";
 const origin = new URL(process.env.PUBLIC_URL || "http://localhost:3000")
   .origin;
@@ -110,7 +118,7 @@ const auditFilterStmts = Object.fromEntries(
     ),
   ]),
 );
-const app = Bun.serve<{ id: string; login: string }>({
+const app = Bun.serve<{ id: string; login: string; detach?: () => void }>({
   port: Number(process.env.PORT || 3000),
   maxRequestBodySize: 16 * 1024 * 1024,
   idleTimeout: 0,
@@ -343,20 +351,19 @@ const app = Bun.serve<{ id: string; login: string }>({
     open(ws) {
       const s = sessions.get(ws.data.id);
       if (!s) return ws.close();
-      s.writer = true;
       ws.send(buffered(s));
       const send = (v: string) => {
         if (ws.send(v) === 0) ws.close();
       };
-      s.ch.on("data", send);
-      s.ch.once("close", () => {
+      const ended = () => {
         try {
           ws.send("\u0000momo-ended");
         } catch {
           // WS 已断开时无需再通知
         }
         ws.close();
-      });
+      };
+      const detach = attachWriter(s, send, ended);
       const timer = setInterval(() => {
         if (
           !sessions.has(s.id) ||
@@ -364,10 +371,13 @@ const app = Bun.serve<{ id: string; login: string }>({
           ws.readyState !== 1
         ) {
           clearInterval(timer);
-          s.ch.off("data", send);
           ws.close();
         }
       }, 1000);
+      ws.data.detach = () => {
+        clearInterval(timer);
+        detach();
+      };
     },
     message(ws, msg) {
       const s = sessions.get(ws.data.id);
@@ -384,8 +394,8 @@ const app = Bun.serve<{ id: string; login: string }>({
       } else s.ch.write(msg);
     },
     close(ws) {
-      const s = sessions.get(ws.data.id);
-      if (s) s.writer = false;
+      ws.data.detach?.();
+      delete ws.data.detach;
       writers.delete(ws.data.id);
     },
   },

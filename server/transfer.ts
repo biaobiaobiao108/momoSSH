@@ -13,6 +13,7 @@ const pending = new Map<
     path: string;
     offset: number;
     digest: ReturnType<typeof createHash>;
+    reserved: number;
     busy: boolean;
     last: number;
   }
@@ -34,10 +35,16 @@ export const UPLOAD_MAX_FILE = 8 * 1024 * 1024 * 1024;
 export const UPLOAD_MAX_PENDING_BYTES = 16 * 1024 * 1024 * 1024;
 export const UPLOAD_MAX_PER_ACTOR = 32;
 const UPLOAD_TTL_MS = 900000;
-function pendingBytes() {
-  let n = 0;
-  for (const v of pending.values()) n += v.offset;
-  return n;
+type UploadSize = { offset: number; reserved: number };
+export function reserveUpload(
+  uploads: Iterable<UploadSize>,
+  current: UploadSize,
+  bytes: number,
+) {
+  let total = bytes;
+  for (const v of uploads) total += v.offset + v.reserved;
+  if (total > UPLOAD_MAX_PENDING_BYTES) throw Error("未完成上传总量已达上限");
+  current.reserved = bytes;
 }
 function actorPending(actor: string) {
   let n = 0;
@@ -137,6 +144,7 @@ export async function chunk(
   actor: string,
   p: {
     id?: string;
+    firstId?: string;
     host: string;
     path: string;
     offset: number;
@@ -148,27 +156,37 @@ export async function chunk(
 ) {
   signal?.throwIfAborted();
   // 已完成记录优先：响应丢失后以同一 id 的 finish/cancel 重试返回原结果
-  if (p.id) {
-    const done = completed.get(p.id);
+  if (p.firstId && (p.id || p.offset !== 0 || p.cancel))
+    throw Error("首块 ID 只能用于新上传");
+  const id = p.id ?? p.firstId ?? token();
+  if (p.id || p.firstId) {
+    const done = completed.get(id);
     if (
       done &&
       done.actor === actor &&
       done.host === p.host &&
       done.path === p.path
-    )
+    ) {
+      if (
+        p.firstId &&
+        (!p.finish || hash(Buffer.from(p.data, "base64")) !== done.sha256)
+      )
+        throw Error("上传 ID 已使用");
       return {
-        id: p.id,
+        id,
         offset: done.offset,
         sha256: done.sha256,
         alreadyCompleted: true,
       };
+    }
   }
   if (!p.id && (p.offset !== 0 || p.cancel))
     throw Error("上传 ID 或偏移量无效");
   if (!p.id && pending.size >= 256) throw Error("上传会话数量已达上限");
   if (!p.id && actorPending(actor) >= UPLOAD_MAX_PER_ACTOR)
     throw Error("单个操作者上传会话已达上限");
-  const id = p.id ?? token();
+  if (!p.id && (pending.has(id) || completed.has(id)))
+    throw Error("上传 ID 已使用");
   if (!p.id)
     pending.set(id, {
       wrapper: f,
@@ -177,6 +195,7 @@ export async function chunk(
       path: p.path,
       offset: 0,
       digest: createHash("sha256"),
+      reserved: 0,
       busy: false,
       last: Date.now(),
     });
@@ -204,8 +223,8 @@ export async function chunk(
     const bytes = Buffer.from(p.data, "base64");
     if (v.offset + bytes.length > UPLOAD_MAX_FILE)
       throw Error("上传文件超过大小上限");
-    if (pendingBytes() + bytes.length > UPLOAD_MAX_PENDING_BYTES)
-      throw Error("未完成上传总量已达上限");
+    // 不同设备的写锁独立，在下一次 await 前计入全局额度。
+    reserveUpload(pending.values(), v, bytes.length);
     if (p.id) {
       const st = await cb<Stats>((done) => f.lstat(tmp, done));
       if (!st.isFile() || st.size !== v.offset) throw Error("临时文件已更改");
@@ -216,6 +235,7 @@ export async function chunk(
     created = true;
     signal?.throwIfAborted();
     v.offset += bytes.length;
+    v.reserved = 0;
     v.digest.update(bytes);
     const result = {
       id,
@@ -258,6 +278,7 @@ export async function chunk(
     }
     throw e;
   } finally {
+    v.reserved = 0;
     v.busy = false;
     v.last = Date.now();
   }

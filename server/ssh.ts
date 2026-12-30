@@ -218,6 +218,20 @@ type Session = {
   reason?: string;
 };
 export const sessions = new Map<string, Session>();
+export function attachWriter(
+  s: Session,
+  send: (data: string) => void,
+  ended: () => void,
+) {
+  s.writer = true;
+  s.ch.on("data", send);
+  s.ch.once("close", ended);
+  return () => {
+    s.ch.off("data", send);
+    s.ch.off("close", ended);
+    s.writer = false;
+  };
+}
 export function view(s: Session) {
   return {
     id: s.id,

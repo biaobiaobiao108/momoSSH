@@ -135,6 +135,21 @@ test("pinned SSH exec and terminal", async () => {
   });
   const id = (await start("", "local", "session", "", 0)).id;
   const s = sessions.get(id)!;
+  const { attachWriter } = await import("../server/ssh");
+  const listeners = () =>
+    ["data", "close"].map((event) => s.ch.listenerCount(event));
+  const initial = listeners();
+  for (let i = 0; i < 20; i++) {
+    const detach = attachWriter(
+      s,
+      () => {},
+      () => {},
+    );
+    expect(s.writer).toBe(true);
+    detach();
+    expect(s.writer).toBe(false);
+    expect(listeners()).toEqual(initial);
+  }
   const other = { ...h, id: "other" };
   store.put("host", other);
   const second = await start("", "other", "session", "", 0);
@@ -773,6 +788,43 @@ test("pinned SSH exec and terminal", async () => {
       ]);
       const { chunk, range } = await import("../server/transfer");
       const p = { path: "large", host: "local", offset: 0, data: "YWJj" };
+      const firstId = randomBytes(32).toString("hex");
+      const single = { ...p, path: "single-upload", firstId, finish: true };
+      await invoke("upload_chunk", single);
+      expect(
+        await invoke("upload_chunk", {
+          ...p,
+          path: single.path,
+          id: firstId,
+          data: "",
+          cancel: true,
+        }),
+      ).toMatchObject({ id: firstId, offset: 3, alreadyCompleted: true });
+      expect(await invoke("upload_chunk", single)).toMatchObject({
+        id: firstId,
+        alreadyCompleted: true,
+      });
+      await expect(
+        invoke("upload_chunk", { ...single, data: "ZA==" }),
+      ).rejects.toThrow("已使用");
+      await expect(
+        invoke("upload_chunk", { ...single, id: firstId }),
+      ).rejects.toThrow("首块 ID");
+      const interruptedId = randomBytes(32).toString("hex");
+      await invoke("upload_chunk", { ...p, firstId: interruptedId });
+      await expect(
+        invoke("upload_chunk", { ...p, firstId: interruptedId }),
+      ).rejects.toThrow("已使用");
+      expect(
+        await invoke("upload_chunk", {
+          ...p,
+          id: interruptedId,
+          cancel: true,
+          data: "",
+        }),
+      ).toMatchObject({ cancelled: true });
+      expect((await get(f, single.path)).toString()).toBe("abc");
+      await expect(chunk(f, "other", single)).rejects.toThrow("已使用");
       const first = await chunk(f, "", p);
       await chunk(f, "", { ...p, offset: 3, id: first.id, finish: true });
       expect((await range(f, "large", 1, 4)).data).toBe(
@@ -1019,3 +1071,17 @@ test("pinned SSH exec and terminal", async () => {
     }
   }
 }, 15000);
+
+test("并发上传预留空间计入总量，释放后可重新申请", async () => {
+  const { reserveUpload, UPLOAD_MAX_PENDING_BYTES } =
+    await import("../server/transfer");
+  const a = { offset: UPLOAD_MAX_PENDING_BYTES / 2, reserved: 0 };
+  const b = { offset: a.offset - 3, reserved: 0 };
+  const uploads = [a, b];
+  reserveUpload(uploads, b, 3);
+  expect(() => reserveUpload(uploads, a, 1)).toThrow("总量");
+  expect(a.reserved).toBe(0);
+  b.reserved = 0;
+  reserveUpload(uploads, a, 1);
+  expect(a.reserved).toBe(1);
+});
