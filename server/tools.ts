@@ -42,6 +42,8 @@ import {
   releaseFiles,
   get,
   write,
+  snapshotFile,
+  closeSnapshot,
 } from "./ssh";
 const str = z.string(),
   path = str.min(1),
@@ -1028,67 +1030,74 @@ function register(server?: McpServer, actor = "") {
     const edits = p.edits ?? [
       change.parse({ search: p.search, replacement: p.replacement }),
     ];
-    const before = await get(f, p.path);
-    if (hash(before) !== p.version) throw Error("文件版本冲突");
-    let data = new TextDecoder("utf-8", {
-      fatal: true,
-      ignoreBOM: true,
-    }).decode(before);
-    const changes = [];
-    for (const { search, replacement } of edits) {
-      const offset = data.indexOf(search);
-      if (offset < 0 || data.indexOf(search, offset + 1) >= 0)
-        throw Error("版本或匹配数量错误");
-      changes.push({
-        offset,
-        removed: search.length,
-        added: replacement.length,
-      });
-      data =
-        data.slice(0, offset) +
-        replacement +
-        data.slice(offset + search.length);
-      if (Buffer.byteLength(data) > 8388608) throw Error("编辑结果超过 8 MiB");
+    // 快照一次打开读全量；提交时整份快照传给 write 复用（免重开重读与末次复核的整文件读）
+    const snap = await snapshotFile(f, p.path);
+    try {
+      const before = snap.data;
+      if (hash(before) !== p.version) throw Error("文件版本冲突");
+      let data = new TextDecoder("utf-8", {
+        fatal: true,
+        ignoreBOM: true,
+      }).decode(before);
+      const changes = [];
+      for (const { search, replacement } of edits) {
+        const offset = data.indexOf(search);
+        if (offset < 0 || data.indexOf(search, offset + 1) >= 0)
+          throw Error("版本或匹配数量错误");
+        changes.push({
+          offset,
+          removed: search.length,
+          added: replacement.length,
+        });
+        data =
+          data.slice(0, offset) +
+          replacement +
+          data.slice(offset + search.length);
+        if (Buffer.byteLength(data) > 8388608)
+          throw Error("编辑结果超过 8 MiB");
+      }
+      const version = hash(data);
+      const meta = { previousVersion: p.version, version };
+      if (commit)
+        return version === p.version
+          ? { ...meta, unchanged: true, applied: false }
+          : {
+              ...meta,
+              applied: true,
+              ...(await write(f, p.path, Buffer.from(data), p.version, snap)),
+            };
+      const old = before.toString();
+      let start = 0,
+        end = 0;
+      while (start < old.length && old[start] === data[start]) start++;
+      while (
+        end < Math.min(old.length, data.length) - start &&
+        old.at(-end - 1) === data.at(-end - 1)
+      )
+        end++;
+      const cap = Math.min(1024, Math.floor(budget / 4));
+      const diff = {
+        start,
+        before: old.slice(start, Math.min(old.length - end, start + cap)),
+        after: data.slice(start, Math.min(data.length - end, start + cap)),
+        truncated: Math.max(old.length, data.length) - end - start > cap,
+      };
+      // 默认只交 diff 与摘要，正文回传给调用方改用 read_file 按需翻页；
+      // fullPreview=true 时预览上限收敛至 64 KiB，超出仍靠 read_file。
+      // applied 显式标记是否落盘，摘要层不按字段是否存在推断。
+      if (!fullPreview) return { ...meta, diff, changes, applied: false };
+      const previewBudget = Math.min(budget, 65536);
+      return {
+        ...meta,
+        diff,
+        changes,
+        applied: false,
+        preview: data.slice(0, previewBudget),
+        truncated: data.length > previewBudget,
+      };
+    } finally {
+      await closeSnapshot(f, snap);
     }
-    const version = hash(data);
-    const meta = { previousVersion: p.version, version };
-    if (commit)
-      return version === p.version
-        ? { ...meta, unchanged: true, applied: false }
-        : {
-            ...meta,
-            applied: true,
-            ...(await write(f, p.path, Buffer.from(data), p.version)),
-          };
-    const old = before.toString();
-    let start = 0,
-      end = 0;
-    while (start < old.length && old[start] === data[start]) start++;
-    while (
-      end < Math.min(old.length, data.length) - start &&
-      old.at(-end - 1) === data.at(-end - 1)
-    )
-      end++;
-    const cap = Math.min(1024, Math.floor(budget / 4));
-    const diff = {
-      start,
-      before: old.slice(start, Math.min(old.length - end, start + cap)),
-      after: data.slice(start, Math.min(data.length - end, start + cap)),
-      truncated: Math.max(old.length, data.length) - end - start > cap,
-    };
-    // 默认只交 diff 与摘要，正文回传给调用方改用 read_file 按需翻页；
-    // fullPreview=true 时预览上限收敛至 64 KiB，超出仍靠 read_file。
-    // applied 显式标记是否落盘，摘要层不按字段是否存在推断。
-    if (!fullPreview) return { ...meta, diff, changes, applied: false };
-    const previewBudget = Math.min(budget, 65536);
-    return {
-      ...meta,
-      diff,
-      changes,
-      applied: false,
-      preview: data.slice(0, previewBudget),
-      truncated: data.length > previewBudget,
-    };
   }
   tool(
     "edit_file",

@@ -82,10 +82,30 @@ export function reset(ids?: Set<string>) {
       sessions.delete(s.id);
     }
 }
-// SFTP 并发度：实测 steelway 每往返约 150ms，8 路并发读 8MiB 约 1.9s，
-// 顺序读约 7.6s、默认流约 21.8s；32 路无额外收益。段大小 1MiB 与请求分块一致。
-export const IO_CONCURRENCY = 8;
-export const IO_SEGMENT = 1048576;
+// SFTP 并发度：steelway 每往返约 150ms，段越小在途越多、延迟摊得越开；
+// 实测 2MiB 读段 1MiB 约 1.30s、64KiB×16 约 0.67s，8MiB 时 128KiB 与 64KiB 同为约 1.57s。
+// flymoo 往返近乎免费，128KiB 段仍是最优档（28ms/8MiB 约 100ms）。取段 128KiB、并发 16。
+export const IO_CONCURRENCY = 16;
+export const IO_SEGMENT = 131072;
+// 有界分段执行：至多 IO_CONCURRENCY 个段在途，段按绝对偏移互不依赖。
+export async function runSegments(
+  total: number,
+  fn: (base: number, len: number) => Promise<void>,
+) {
+  if (!total) return;
+  let nextBase = 0;
+  const workers = Array.from(
+    { length: Math.min(IO_CONCURRENCY, Math.ceil(total / IO_SEGMENT)) },
+    async () => {
+      while (nextBase < total) {
+        const base = nextBase;
+        nextBase += IO_SEGMENT;
+        await fn(base, Math.min(IO_SEGMENT, total - base));
+      }
+    },
+  );
+  await Promise.all(workers);
+}
 export async function writeAllAt(
   f: SFTPWrapper,
   handle: Buffer,
@@ -872,12 +892,9 @@ type Stats = import("ssh2").Stats;
 // 数据段并行读入同一缓冲。8MiB 上限内至多 8 段。
 export async function readWhole(f: SFTPWrapper, handle: Buffer, size: number) {
   const buf = Buffer.alloc(size);
-  const tasks: Promise<void>[] = [];
-  for (let base = 0; base < size; base += IO_SEGMENT)
-    tasks.push(
-      readInto(f, handle, buf, base, base, Math.min(IO_SEGMENT, size - base)),
-    );
-  await Promise.all(tasks);
+  await runSegments(size, (base, len) =>
+    readInto(f, handle, buf, base, base, len),
+  );
   return buf;
 }
 export async function get(f: SFTPWrapper, path: string) {
@@ -894,18 +911,40 @@ export async function get(f: SFTPWrapper, path: string) {
 // 并行分段写同一句柄：段独立按绝对偏移写入，拒绝时其余段 Promise 已由
 // Promise.all 统一接管（all 拒绝后其余结果被忽略，但回调仍会执行完毕）。
 export async function writeWhole(f: SFTPWrapper, handle: Buffer, data: Buffer) {
-  const tasks: Promise<void>[] = [];
-  for (let base = 0; base < data.length; base += IO_SEGMENT) {
-    const len = Math.min(IO_SEGMENT, data.length - base);
-    tasks.push(writeAllAt(f, handle, data.subarray(base, base + len), base));
+  await runSegments(data.length, (base, len) =>
+    writeAllAt(f, handle, data.subarray(base, base + len), base),
+  );
+}
+// 编辑快照：同一次打开读出的旧内容与属性。edit 路径把自己读到的快照传进来，
+// write 不再重开目标文件：省一次 open 与一遍全量读（高延迟设备上约 1s）。
+export type Snapshot = {
+  handle: Buffer;
+  data: Buffer;
+  attrs: Stats;
+};
+export async function snapshotFile(f: SFTPWrapper, path: string) {
+  const handle = await cb<Buffer>((done) => f.open(path, "r", done));
+  try {
+    const attrs = await cb<Stats>((done) => f.fstat(handle, done));
+    if (!attrs.isFile()) throw Error("仅允许替换普通文件");
+    if (attrs.size > 8388608)
+      throw Error("仅支持 8 MiB 以内普通文件，请使用流式传输");
+    const data = await readWhole(f, handle, attrs.size);
+    return { handle, data, attrs };
+  } catch (e) {
+    await cb<void>((done) => f.close(handle, done)).catch(() => {});
+    throw e;
   }
-  await Promise.all(tasks);
+}
+export async function closeSnapshot(f: SFTPWrapper, snap: Snapshot) {
+  await cb<void>((done) => f.close(snap.handle, done)).catch(() => {});
 }
 export async function write(
   f: SFTPWrapper,
   path: string,
   data: Buffer,
   version?: string,
+  snapshot?: Snapshot,
 ) {
   if (data.length > 8388608) throw Error("编辑结果超过 8 MiB");
   let backup: string | undefined,
@@ -925,47 +964,74 @@ export async function write(
       throw e;
     }
   };
+  let snapHandle: Buffer | undefined;
   if (version) {
-    const handle = await cb<Buffer>((done) => f.open(path, "r", done));
-    try {
-      const attrs = await cb<Stats>((done) => f.fstat(handle, done));
-      if (!attrs.isFile()) throw Error("仅允许替换普通文件");
-      if (attrs.size > 8388608)
-        throw Error("仅支持 8 MiB 以内普通文件，请使用流式传输");
-      beforeData = await readWhole(f, handle, attrs.size);
-      owner = attrs;
-      mode = attrs.mode & 0o777;
-    } finally {
-      await cb<void>((done) => f.close(handle, done)).catch(() => {});
+    if (snapshot) {
+      beforeData = snapshot.data;
+      owner = snapshot.attrs;
+      snapHandle = snapshot.handle;
+    } else {
+      const snap = await snapshotFile(f, path);
+      beforeData = snap.data;
+      owner = snap.attrs;
+      snapHandle = snap.handle;
     }
-    if (hash(beforeData) !== version) throw Error("文件版本冲突");
+    mode = owner.mode & 0o777;
+    if (hash(beforeData) !== version) {
+      // write 消费快照句柄（传入的由调用方 edit 在 finally 兜底关闭，双关无害）
+      const h = snapHandle;
+      if (h) await cb<void>((done) => f.close(h, done)).catch(() => {});
+      throw Error("文件版本冲突");
+    }
     backup = tmp + ".bak";
   }
   try {
-    if (backup) {
-      const bh = await openWrite(backup, beforeData!, 0o600);
-      await cb<void>((done) => f.close(bh, done));
-    }
-    const handle = await openWrite(tmp, data, mode);
+    // 备份写与临时文件写无依赖：并行开句柄分段写，各自失败时另一方句柄
+    // 由 openWrite 的 catch 关闭，Promise.all 拒绝后落入外层清理。
+    const [, handle] = await Promise.all([
+      backup
+        ? openWrite(backup, beforeData!, 0o600).then(async (h) => {
+            await cb<void>((done) => f.close(h, done)).catch(() => {});
+            return h;
+          })
+        : Promise.resolve(undefined as Buffer | undefined),
+      openWrite(tmp, data, mode),
+    ]);
     try {
       const st = await cb<Stats>((done) => f.fstat(handle, done));
       if (st.size !== data.length) throw Error("校验失败");
-      // 同句柄回读并行摘要：字节来自已写入的内存缓冲之外，捕获短写后
-      // 文件被改或服务端写坏。size 已由 fstat 确认，这里只核内容摘要。
-      if (
-        (await hashHandle(f, handle, data.length, createHash("sha256"))) !==
-        hash(data)
-      )
-        throw Error("校验失败");
-      if (owner && (st.uid !== owner.uid || st.gid !== owner.gid))
-        await cb<void>((done) => f.fchown(handle, owner.uid, owner.gid, done));
-      if (owner) await cb<void>((done) => f.fchmod(handle, mode, done));
-      if (version) {
-        const cur = await get(f, path);
-        if (hash(cur) !== version) throw Error("文件版本冲突");
-      }
+      // 临时文件回读摘要与目标复核在原快照句柄上并行：两者无依赖。
+      // 句柄已开在发布前的 inode 上，外部进程改名替换路径不影响复核对象；
+      // 末次复核仍在 rename 前完成，窗口与原实现一致。
+      const [writtenHash] = await Promise.all([
+        hashHandle(f, handle, data.length, createHash("sha256")),
+        (async () => {
+          if (!version) return;
+          const cur = snapHandle
+            ? await hashHandle(
+                f,
+                snapHandle,
+                beforeData!.length,
+                createHash("sha256"),
+              )
+            : hash(await get(f, path));
+          if (cur !== version) throw Error("文件版本冲突");
+        })(),
+      ]);
+      if (writtenHash !== hash(data)) throw Error("校验失败");
+      // 属主与权限互不依赖，并行设置；无属主（新建）时跳过。
+      await Promise.all([
+        owner && (st.uid !== owner.uid || st.gid !== owner.gid)
+          ? cb<void>((done) => f.fchown(handle, owner.uid, owner.gid, done))
+          : Promise.resolve(),
+        owner
+          ? cb<void>((done) => f.fchmod(handle, mode, done))
+          : Promise.resolve(),
+      ]);
     } finally {
       await cb<void>((done) => f.close(handle, done)).catch(() => {});
+      if (snapHandle)
+        await cb<void>((done) => f.close(snapHandle, done)).catch(() => {});
     }
     if (version) {
       await cb<void>((done) => f.ext_openssh_rename(tmp, path, done));
@@ -973,6 +1039,8 @@ export async function write(
       await publish(f, tmp, path);
     }
   } catch (e) {
+    if (snapHandle)
+      await cb<void>((done) => f.close(snapHandle, done)).catch(() => {});
     const cleanups: unknown[] = [];
     for (const target of [tmp, backup]) {
       if (!target) continue;

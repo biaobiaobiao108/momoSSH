@@ -8,6 +8,7 @@ import {
   hashHandle,
   IO_CONCURRENCY,
   IO_SEGMENT,
+  runSegments,
 } from "./ssh";
 import { token, hash } from "./store";
 const pending = new Map<
@@ -320,14 +321,9 @@ export async function readRange(
   if (bytes.length) {
     const handle = await cb<Buffer>((done) => f.open(path, "r", done));
     try {
-      // 单句柄并行分段读：段间无依赖，实测 1MiB 段并行 8MiB 约 1.9s，
-      // 上限 8MiB 时至多 8 段在途，与 IO_CONCURRENCY 一致。
-      const tasks: Promise<void>[] = [];
-      for (let base = 0; base < bytes.length; base += IO_SEGMENT) {
-        const len = Math.min(IO_SEGMENT, bytes.length - base);
-        tasks.push(readInto(f, handle, bytes, base, offset + base, len));
-      }
-      await Promise.all(tasks);
+      await runSegments(bytes.length, (base, len) =>
+        readInto(f, handle, bytes, base, offset + base, len),
+      );
     } finally {
       await cb<void>((done) => f.close(handle, done));
     }
