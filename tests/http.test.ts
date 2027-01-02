@@ -4,7 +4,15 @@ import { randomBytes } from "node:crypto";
 test("admin and MCP lifecycle", async () => {
   const dir = mkdtempSync("/tmp/momo-http-");
   writeFileSync(dir + "/key", randomBytes(32).toString("hex"));
-  const origin = "http://127.0.0.1:36794",
+  // 动态空闲端口：并行跑 bun test 时不与其它文件（及自身重启）撞端口
+  const probe = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: { data() {}, open() {}, close() {}, error() {} },
+  });
+  const freePort = probe.port;
+  probe.stop(true);
+  const origin = "http://127.0.0.1:" + freePort,
     password = randomBytes(16).toString("hex"),
     mcpToken = randomBytes(32).toString("hex");
   mkdirSync(dir + "/dist");
@@ -13,7 +21,7 @@ test("admin and MCP lifecycle", async () => {
       cwd: dir,
       env: {
         ...process.env,
-        PORT: "36794",
+        PORT: String(freePort),
         PUBLIC_URL: origin,
         DATA_DIR: dir,
         KEY_FILE: dir + "/key",

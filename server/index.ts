@@ -98,12 +98,33 @@ db.run("create index if not exists audit_request on audit(requestId)");
 const auditRequest = db.prepare(
   "select * from audit where requestId=? order by rowid",
 );
-// rowid 游标分页：新记录插入不影响已翻页面的位置，游标传上一页最后一行的 rowid。
-const auditPage = db.prepare(
-  "select rowid,t,actor,host,action,result,requestId from audit where rowid<? and (? is null or actor=?) and (? is null or host=?) and (? is null or action=?) and (? is null or result=?) order by rowid desc limit ?",
-);
-// 筛选选项按固定列名预编译（列名来自代码常量，非外部输入）
 const auditFilterCols = ["actor", "host", "action", "result"] as const;
+// 筛选索引：查询计划由 index.ts 按位生成并预编译（见下 auditPageFor），
+// 每个筛选列建索引，索引项按 rowid 隐式有序，等值检索可倒序取页；
+// 无筛选走 rowid 倒序主键；多列等值由 SQLite 选一索引再过滤，
+// 远胜旧 (? is null or col=?) 恒全表扫描。
+for (const col of auditFilterCols)
+  db.run(
+    "create index if not exists audit_" + col + ' on audit("' + col + '")',
+  );
+// rowid 游标分页：新记录插入不影响已翻页面的位置，游标传上一页最后一行的 rowid。
+// 按筛选子集预编译 16 条语句（列名来自代码常量，非外部输入），命中索引计划。
+const auditPageCache = new Map<string, ReturnType<typeof db.prepare>>();
+function auditPageFor(active: readonly string[]) {
+  const key = active.join(",");
+  const hit = auditPageCache.get(key);
+  if (hit) return hit;
+  const conds = active.map((col) => '"' + col + '"=?').join(" and ");
+  const where =
+    "rowid<?" + (conds ? " and " + conds : "") + " order by rowid desc limit ?";
+  const stmt = db.prepare(
+    "select rowid,t,actor,host,action,result,requestId from audit where " +
+      where,
+  );
+  auditPageCache.set(key, stmt);
+  return stmt;
+}
+// 筛选选项按固定列名预编译（列名来自代码常量，非外部输入）
 const auditFilterStmts = Object.fromEntries(
   auditFilterCols.map((col) => [
     col,
@@ -246,13 +267,12 @@ const app = Bun.serve<{ id: string; login: string; detach?: () => void }>({
           .max(200)
           .default(50)
           .parse(p.limit);
-        const filters = auditFilterCols.flatMap((col) => {
-          const value = z.string().optional().parse(p[col]) || null;
-          return [value, value];
-        });
-        const rows = auditPage.all(
+        const activeCols = auditFilterCols.filter((col) =>
+          z.string().optional().parse(p[col]),
+        );
+        const rows = auditPageFor(activeCols).all(
           cursor ?? Number.MAX_SAFE_INTEGER,
-          ...filters,
+          ...activeCols.map((col) => z.string().parse(p[col])),
           limit + 1,
         ) as Record<string, unknown>[];
         const hasMore = rows.length > limit;
@@ -352,11 +372,29 @@ const app = Bun.serve<{ id: string; login: string; detach?: () => void }>({
       const s = sessions.get(ws.data.id);
       if (!s) return ws.close();
       ws.send(buffered(s));
-      const send = (v: string) => {
+      // 数据合并：高频小片攒 8ms 或满 16KiB 发一帧，减少 WS 帧与
+      // 浏览器 xterm write 次数；低延迟交互仍在同帧内（8ms 内）。
+      let pendingData = "",
+        flushTimer: ReturnType<typeof setTimeout> | undefined;
+      const flush = () => {
+        flushTimer = undefined;
+        if (!pendingData) return;
+        const v = pendingData;
+        pendingData = "";
         if (ws.send(v) === 0) ws.close();
       };
+      const send = (v: string) => {
+        pendingData += v;
+        if (pendingData.length >= 16384) {
+          if (flushTimer) clearTimeout(flushTimer);
+          flush();
+        } else if (!flushTimer) flushTimer = setTimeout(flush, 8);
+      };
       const ended = () => {
+        if (flushTimer) clearTimeout(flushTimer);
+        flushTimer = undefined;
         try {
+          if (pendingData) flush();
           ws.send("\u0000momo-ended");
         } catch {
           // WS 已断开时无需再通知
@@ -376,6 +414,7 @@ const app = Bun.serve<{ id: string; login: string; detach?: () => void }>({
       }, 1000);
       ws.data.detach = () => {
         clearInterval(timer);
+        if (flushTimer) clearTimeout(flushTimer);
         detach();
       };
     },

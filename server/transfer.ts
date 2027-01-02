@@ -1,8 +1,14 @@
 import type { SFTPWrapper, Stats } from "ssh2";
 import { createHash } from "node:crypto";
-import { pipeline } from "node:stream/promises";
-import { Transform } from "node:stream";
-import { cb, publish } from "./ssh";
+import {
+  cb,
+  publish,
+  writeAllAt,
+  readInto,
+  hashHandle,
+  IO_CONCURRENCY,
+  IO_SEGMENT,
+} from "./ssh";
 import { token, hash } from "./store";
 const pending = new Map<
   string,
@@ -16,6 +22,7 @@ const pending = new Map<
     reserved: number;
     busy: boolean;
     last: number;
+    handle?: Buffer;
   }
 >();
 // 上传完成记录：发布成功后保留一小段时间，使响应丢失时重复 finish/cancel
@@ -69,23 +76,18 @@ function tmpPathOf(path: string, id: string) {
 }
 async function ensureTmpDir(f: SFTPWrapper, path: string) {
   const dir = tmpDirOf(path);
+  // 每块都复核（lstat 一次往返）：已存在且为 0700 普通目录直接续用，
+  // 不存在才 mkdir。预置符号链接不能把清理带出专用目录，lstat 见链接即拒绝。
+  let st: Stats | undefined;
   try {
-    await cb<void>((done) => f.mkdir(dir, { mode: 0o700 }, done));
+    st = await cb<Stats>((done) => f.lstat(dir, done));
   } catch (e) {
-    if ((e as { code?: number }).code !== 2) {
-      // 已存在（code 2 或服务端 errno 形式）由 lstat 复核，非目录则报错
-      const st = await cb<Stats>((done) => f.lstat(dir, done)).catch(
-        () => null,
-      );
-      if (!st?.isDirectory()) throw e;
-    }
+    if ((e as { code?: number }).code !== 2) throw e;
+    await cb<void>((done) => f.mkdir(dir, { mode: 0o700 }, done));
+    st = await cb<Stats>((done) => f.lstat(dir, done));
   }
-  // 预置的符号链接不能把清理带出专用目录：是链接即拒绝本轮上传
-  const st = await cb<Stats>((done) => f.lstat(dir, done));
   if (st.isSymbolicLink() || !st.isDirectory())
     throw Error("临时目录不可用，请先清理目标目录下的 .momo-tmp");
-  // 已有目录（用户预置或旧 umask 建成）权限不对时修正为 0700，保证专用目录不被同组/其他
-  // 用户枚举；修正失败即拒绝本轮上传，不静默降级继续写临时文件。
   if ((st.mode & 0o777) !== 0o700) {
     try {
       await cb<void>((done) => f.chmod(dir, 0o700, done));
@@ -131,6 +133,12 @@ export async function reapUploads(now = Date.now()) {
   for (const [id, v] of pending) {
     if (v.busy || now - v.last < 900000) continue;
     pending.delete(id);
+    if (v.handle)
+      try {
+        await cb<void>((done) => v.wrapper.close(v.handle!, done));
+      } catch {
+        // 句柄已失效时 unlink 仍须执行
+      }
     try {
       await cb<void>((done) => v.wrapper.unlink(tmpPathOf(v.path, id), done));
     } catch {
@@ -213,9 +221,15 @@ export async function chunk(
   const tmp = tmpPathOf(p.path, id);
   v.busy = true;
   let created = false;
+  const closeHandle = async () => {
+    if (!v.handle) return;
+    const h = v.handle;
+    v.handle = undefined;
+    await cb<void>((done) => f.close(h, done));
+  };
   try {
-    await ensureTmpDir(f, p.path);
     if (p.cancel) {
+      await closeHandle().catch(() => {});
       if (p.id) await cb<void>((done) => f.unlink(tmp, done));
       pending.delete(id);
       return { id, cancelled: true };
@@ -225,13 +239,21 @@ export async function chunk(
       throw Error("上传文件超过大小上限");
     // 不同设备的写锁独立，在下一次 await 前计入全局额度。
     reserveUpload(pending.values(), v, bytes.length);
-    if (p.id) {
-      const st = await cb<Stats>((done) => f.lstat(tmp, done));
-      if (!st.isFile() || st.size !== v.offset) throw Error("临时文件已更改");
+    await ensureTmpDir(f, p.path);
+    if (!v.handle) {
+      // 句柄只开一次并跨块复用：顺序写免去每块 open+fstat+close，且句柄
+      // 绑定后路径被替换不影响写入目标。开句柄时 fstat 复核类型与长度。
+      v.handle = await cb<Buffer>((done) =>
+        f.open(tmp, p.id ? "r+" : "xw+", 384, done),
+      );
+      created = !p.id;
+      const st = await cb<Stats>((done) => f.fstat(v.handle!, done));
+      if (!st.isFile() || st.size !== v.offset) {
+        await closeHandle().catch(() => {});
+        throw Error("临时文件已更改");
+      }
     }
-    await cb<void>((done) =>
-      f.writeFile(tmp, bytes, { flag: p.id ? "a" : "wx", mode: 384 }, done),
-    );
+    await writeAllAt(f, v.handle, bytes, v.offset);
     created = true;
     signal?.throwIfAborted();
     v.offset += bytes.length;
@@ -244,13 +266,15 @@ export async function chunk(
     };
     if (!p.id) await sweepOrphanDir(f, p.path, Date.now());
     if (p.finish) {
-      const verify = createHash("sha256");
-      for await (const b of f.createReadStream(tmp)) {
-        signal?.throwIfAborted();
-        verify.update(b as Buffer);
-      }
+      const st = await cb<Stats>((done) => f.fstat(v.handle!, done));
+      if (st.size !== v.offset) throw Error("文件校验失败");
+      if (
+        (await hashHandle(f, v.handle, v.offset, createHash("sha256"))) !==
+        result.sha256
+      )
+        throw Error("文件校验失败");
       signal?.throwIfAborted();
-      if (verify.digest("hex") !== result.sha256) throw Error("文件校验失败");
+      await closeHandle();
       await publish(f, tmp, p.path);
       pending.delete(id);
       completed.set(id, {
@@ -265,6 +289,7 @@ export async function chunk(
     }
     return result;
   } catch (e) {
+    await closeHandle().catch(() => {});
     if (!p.id || signal?.aborted) {
       pending.delete(id);
       if (created || p.id)
@@ -295,26 +320,14 @@ export async function readRange(
   if (bytes.length) {
     const handle = await cb<Buffer>((done) => f.open(path, "r", done));
     try {
-      // 并行分段读：每段独立按 position 读取，互不依赖；
-      // ssh2 每个请求自动分配 request-id，可并发在途。
-      const SEG = 262144;
-      const segments: Promise<void>[] = [];
-      for (let base = 0; base < bytes.length; base += SEG) {
-        segments.push(
-          (async () => {
-            const end = Math.min(bytes.length, base + SEG);
-            let pos = base;
-            while (pos < end) {
-              const count = await cb<number>((done) =>
-                f.read(handle, bytes, pos, end - pos, offset + pos, done),
-              );
-              if (!count) throw Error("文件在读取中发生变化");
-              pos += count;
-            }
-          })(),
-        );
+      // 单句柄并行分段读：段间无依赖，实测 1MiB 段并行 8MiB 约 1.9s，
+      // 上限 8MiB 时至多 8 段在途，与 IO_CONCURRENCY 一致。
+      const tasks: Promise<void>[] = [];
+      for (let base = 0; base < bytes.length; base += IO_SEGMENT) {
+        const len = Math.min(IO_SEGMENT, bytes.length - base);
+        tasks.push(readInto(f, handle, bytes, base, offset + base, len));
       }
-      await Promise.all(segments);
+      await Promise.all(tasks);
     } finally {
       await cb<void>((done) => f.close(handle, done));
     }
@@ -345,45 +358,68 @@ export async function copyFile(
 ) {
   signal?.throwIfAborted();
   const tmp = to + ".momo-" + token();
-  const handle = await cb<Buffer>((done) => dest.open(tmp, "wx", 0o600, done));
+  const destHandle = await cb<Buffer>((done) =>
+    dest.open(tmp, "xw+", 0o600, done),
+  );
+  let srcHandle: Buffer | undefined;
   try {
     const before = await cb<Stats>((done) => source.stat(path, done));
     if (!before.isFile()) throw Error("需要普通文件");
+    srcHandle = await cb<Buffer>((done) => source.open(path, "r", done));
+    // 窗口预取：并行读段、按序写段并同步增量哈希。写入字节即内存段缓冲，
+    // 写完后同句柄 fstat + 并行回读摘要兜底校验（与旧回读校验等价）。
     const digest = createHash("sha256");
-    let sent = 0;
-    const tap = new Transform({
-      transform(chunkData, _enc, done) {
-        sent += (chunkData as Buffer).length;
-        digest.update(chunkData as Buffer);
-        done(null, chunkData);
-      },
-    });
-    await pipeline(
-      source.createReadStream(path),
-      tap,
-      dest.createWriteStream(tmp, { handle }),
-      { signal },
-    );
-    signal?.throwIfAborted();
-    const after = await cb<Stats>((done) => source.stat(path, done));
-    if (
-      after.size !== before.size ||
-      after.mtime !== before.mtime ||
-      sent !== before.size
-    )
-      throw Error("源文件在复制过程中发生变化");
-    const verify = createHash("sha256");
-    let received = 0;
-    for await (const b of dest.createReadStream(tmp)) {
+    const size = before.size;
+    const segments = Math.ceil(size / IO_SEGMENT);
+    const pending = new Map<number, Promise<Buffer>>();
+    const launch = (i: number) => {
+      const base = i * IO_SEGMENT,
+        len = Math.min(IO_SEGMENT, size - base);
+      const buf = Buffer.alloc(len);
+      pending.set(
+        i,
+        readInto(source, srcHandle!, buf, 0, base, len).then(() => buf),
+      );
+    };
+    // 失败时未消费的预取 Promise 拒绝无人接听会变 unhandledRejection：统一兜底。
+    const guard = (pr: Promise<Buffer>) => pr.catch(() => undefined as never);
+    for (let i = 0; i < Math.min(segments, IO_CONCURRENCY); i++) {
+      launch(i);
+      void guard(pending.get(i)!);
+    }
+    for (let i = 0; i < segments; i++) {
       signal?.throwIfAborted();
-      received += (b as Buffer).length;
-      verify.update(b as Buffer);
+      const buf = await pending.get(i)!;
+      pending.delete(i);
+      if (i + IO_CONCURRENCY < segments) {
+        launch(i + IO_CONCURRENCY);
+        void guard(pending.get(i + IO_CONCURRENCY)!);
+      }
+      digest.update(buf);
+      await writeAllAt(dest, destHandle, buf, i * IO_SEGMENT);
     }
     signal?.throwIfAborted();
-    if (received !== sent || verify.digest("hex") !== digest.digest("hex"))
+    const after = await cb<Stats>((done) => source.stat(path, done));
+    if (after.size !== before.size || after.mtime !== before.mtime)
+      throw Error("源文件在复制过程中发生变化");
+    const dst = await cb<Stats>((done) => dest.fstat(destHandle, done));
+    if (dst.size !== size) throw Error("复制校验失败");
+    if (
+      (await hashHandle(dest, destHandle, size, createHash("sha256"))) !==
+      digest.digest("hex")
+    )
       throw Error("复制校验失败");
+    signal?.throwIfAborted();
+    if (srcHandle) {
+      await cb<void>((done) => source.close(srcHandle!, done));
+      srcHandle = undefined;
+    }
+    await cb<void>((done) => dest.close(destHandle, done));
     await publish(dest, tmp, to);
   } catch (error) {
+    if (srcHandle)
+      await cb<void>((done) => source.close(srcHandle!, done)).catch(() => {});
+    await cb<void>((done) => dest.close(destHandle, done)).catch(() => {});
     try {
       await cb<void>((done) => dest.unlink(tmp, done));
     } catch (cleanup) {

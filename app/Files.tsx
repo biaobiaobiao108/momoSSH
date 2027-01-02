@@ -532,7 +532,7 @@ export function Files({ host }: { host: string }) {
                 {query ? "已加载的文件中没有匹配项" : "目录为空"}
               </div>
             )}
-          {rows
+          {[...rows]
             .filter((r) => r.filename.includes(query))
             .sort((a, b) =>
               sort === "名称"

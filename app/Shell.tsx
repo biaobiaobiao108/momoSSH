@@ -75,11 +75,19 @@ export function Shell({
       }
       t.write(typeof d === "string" ? d : new Uint8Array(d as ArrayBuffer));
     };
+    // 预览行推迟到下一帧：高频输出时每批 write 只读一次当前行，
+    // 不在解析回调里同步 translateToString（会与渲染抢主线程）。
+    let captureQueued = false;
     const capture = () => {
-      if (document.hidden || !ref.current?.offsetWidth) return;
-      const b = t.buffer.active;
-      const row = b.getLine(b.baseY + b.cursorY)?.translateToString(true);
-      if (row) previews.set(tab.id, row.slice(0, 72));
+      if (captureQueued) return;
+      captureQueued = true;
+      requestAnimationFrame(() => {
+        captureQueued = false;
+        if (document.hidden || !ref.current?.offsetWidth) return;
+        const b = t.buffer.active;
+        const row = b.getLine(b.baseY + b.cursorY)?.translateToString(true);
+        if (row) previews.set(tab.id, row.slice(0, 72));
+      });
     };
     const observer = new ResizeObserver(capture);
     observer.observe(ref.current!);
